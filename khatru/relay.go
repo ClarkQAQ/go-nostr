@@ -220,6 +220,23 @@ func (rl *Relay) Stats() (clients, listeners int) {
 	return len(rl.clients), listeners
 }
 
+// DisconnectAll closes all websocket connections currently open on this relay.
+// The usual disconnection cleanup (OnDisconnect, OnListenerRemoved) runs for each of them.
+func (rl *Relay) DisconnectAll() {
+	rl.clientsMutex.Lock()
+	conns := make([]*WebSocket, 0, len(rl.clients))
+	for ws := range rl.clients {
+		conns = append(conns, ws)
+	}
+	rl.clientsMutex.Unlock()
+
+	for _, ws := range conns {
+		// this makes the read loop fail, which triggers the full cleanup
+		ws.cancel()
+		ws.conn.Close()
+	}
+}
+
 type ClientInfo struct {
 	ID                string
 	IP                string
