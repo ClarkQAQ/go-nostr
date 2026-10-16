@@ -3,6 +3,7 @@ package nip77
 import (
 	"context"
 	"fmt"
+	"iter"
 	"sync"
 
 	"fiatjaf.com/nostr"
@@ -14,6 +15,26 @@ type Direction struct {
 	From  nostr.Querier
 	To    nostr.Publisher
 	Items chan nostr.ID
+}
+
+// filteredQuerier drops events that don't match the sync filter, so a remote relay can't
+// make us download arbitrary events by announcing ids that are outside of the filter.
+type filteredQuerier struct {
+	nostr.Querier
+	filter nostr.Filter
+}
+
+func (fq filteredQuerier) QueryEvents(filter nostr.Filter) iter.Seq[nostr.Event] {
+	return func(yield func(nostr.Event) bool) {
+		for evt := range fq.Querier.QueryEvents(filter) {
+			if !fq.filter.Matches(evt) {
+				continue
+			}
+			if !yield(evt) {
+				return
+			}
+		}
+	}
 }
 
 func NegentropySync(
@@ -38,12 +59,23 @@ func NegentropySync(
 ) error {
 	id := "nl-tmp" // for now we can't have more than one subscription in the same connection
 
+	// handlers are cancelled when we return, so they don't hang on channels that will never be closed
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	vec := vector.New()
 	neg := negentropy.New(vec, 60_000, source != nil, target != nil)
+	defer neg.Abort()
 
 	// connect to relay
 	var err error
-	errch := make(chan error)
+	errch := make(chan error, 1)
+	sendErr := func(err error) {
+		select {
+		case errch <- err:
+		default:
+		}
+	}
 	var relay *nostr.Relay
 	relay, err = nostr.RelayConnect(ctx, relayUrl, nostr.RelayOptions{
 		CustomHandler: func(data string) {
@@ -53,15 +85,15 @@ func NegentropySync(
 			}
 			switch env := envelope.(type) {
 			case *OpenEnvelope, *CloseEnvelope:
-				errch <- fmt.Errorf("unexpected %s received from relay", env.Label())
+				sendErr(fmt.Errorf("unexpected %s received from relay", env.Label()))
 				return
 			case *ErrorEnvelope:
-				errch <- fmt.Errorf("relay returned a %s: %s", env.Label(), env.Reason)
+				sendErr(fmt.Errorf("relay returned a %s: %s", env.Label(), env.Reason))
 				return
 			case *MessageEnvelope:
 				nextmsg, err := neg.Reconcile(env.Message)
 				if err != nil {
-					errch <- fmt.Errorf("failed to reconcile: %w", err)
+					sendErr(fmt.Errorf("failed to reconcile: %w", err))
 					return
 				}
 
@@ -75,6 +107,7 @@ func NegentropySync(
 	if err != nil {
 		return err
 	}
+	defer relay.Close()
 
 	// fill our local vector
 	var usedSource nostr.Querier
@@ -121,7 +154,7 @@ func NegentropySync(
 	if target != nil {
 		wg.Go(func() {
 			handle(ctx, Direction{
-				From:  relay,
+				From:  filteredQuerier{relay, filter},
 				To:    target,
 				Items: neg.HaveNots,
 			})
@@ -132,18 +165,11 @@ func NegentropySync(
 	go func() {
 		defer close(done)
 		wg.Wait()
-		select {
-		case errch <- nil:
-		case <-ctx.Done():
-		}
 	}()
 
 	select {
 	case err = <-errch:
-		if err != nil {
-			return err
-		}
-		return nil
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-done:
@@ -156,18 +182,27 @@ func SyncEventsFromIDs(ctx context.Context, dir Direction) {
 	batch := make([]nostr.ID, 0, 50)
 
 	seen := make(map[nostr.ID]struct{})
-	for item := range dir.Items {
-		if _, ok := seen[item]; ok {
-			continue
-		}
-		seen[item] = struct{}{}
-
-		batch = append(batch, item)
-		if len(batch) == 50 {
-			for evt := range dir.From.QueryEvents(nostr.Filter{IDs: batch}) {
-				dir.To.Publish(ctx, evt)
+loop:
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case item, ok := <-dir.Items:
+			if !ok {
+				break loop
 			}
-			batch = batch[:0]
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+
+			batch = append(batch, item)
+			if len(batch) == 50 {
+				for evt := range dir.From.QueryEvents(nostr.Filter{IDs: batch}) {
+					dir.To.Publish(ctx, evt)
+				}
+				batch = batch[:0]
+			}
 		}
 	}
 
