@@ -3,9 +3,11 @@ package negentropy
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"sync"
 	"unsafe"
 
 	"fiatjaf.com/nostr"
@@ -30,7 +32,13 @@ type Negentropy struct {
 
 	Haves    chan nostr.ID
 	HaveNots chan nostr.ID
+
+	aborted   chan struct{}
+	abortOnce sync.Once
+	closeOnce sync.Once
 }
+
+var ErrAborted = errors.New("negentropy session aborted")
 
 type BoundReader struct {
 	lastTimestampIn nostr.Timestamp
@@ -50,6 +58,7 @@ func New(storage Storage, frameSizeLimit int, up, down bool) *Negentropy {
 	n := &Negentropy{
 		storage:        storage,
 		frameSizeLimit: frameSizeLimit,
+		aborted:        make(chan struct{}),
 	}
 
 	if up {
@@ -99,16 +108,33 @@ func (n *Negentropy) Reconcile(msg string) (string, error) {
 	}
 
 	if len(output) == 1 && n.isClient {
-		if n.Haves != nil {
-			close(n.Haves)
-		}
-		if n.HaveNots != nil {
-			close(n.HaveNots)
-		}
+		n.closeOnce.Do(func() {
+			if n.Haves != nil {
+				close(n.Haves)
+			}
+			if n.HaveNots != nil {
+				close(n.HaveNots)
+			}
+		})
 		return "", nil
 	}
 
 	return nostr.HexEncodeToString(output), nil
+}
+
+// Abort unblocks any Reconcile() call that is stuck trying to emit ids on Haves or HaveNots
+// because nobody is reading from them anymore. Haves and HaveNots are not closed in this case.
+func (n *Negentropy) Abort() {
+	n.abortOnce.Do(func() { close(n.aborted) })
+}
+
+func (n *Negentropy) emit(ch chan nostr.ID, id nostr.ID) error {
+	select {
+	case ch <- id:
+		return nil
+	case <-n.aborted:
+		return ErrAborted
+	}
 }
 
 func (n *Negentropy) reconcileAux(reader *bytes.Reader) ([]byte, error) {
@@ -167,7 +193,7 @@ func (n *Negentropy) reconcileAux(reader *bytes.Reader) ([]byte, error) {
 
 		case FingerprintMode:
 			theirFingerprint := [FingerprintSize]byte{}
-			_, err := reader.Read(theirFingerprint[:])
+			_, err := io.ReadFull(reader, theirFingerprint[:])
 			if err != nil {
 				return nil, fmt.Errorf("failed to read fingerprint: %w", err)
 			}
@@ -185,6 +211,9 @@ func (n *Negentropy) reconcileAux(reader *bytes.Reader) ([]byte, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to decode number of ids: %w", err)
 			}
+			if numIds > reader.Len()/32 {
+				return nil, fmt.Errorf("number of ids (%d) exceeds message size", numIds)
+			}
 
 			if theirItems == nil {
 				theirItems = make(map[nostr.ID]struct{}, numIds)
@@ -195,7 +224,7 @@ func (n *Negentropy) reconcileAux(reader *bytes.Reader) ([]byte, error) {
 			// what they have
 			for i := 0; i < numIds; i++ {
 				var id [32]byte
-				if _, err := reader.Read(id[:]); err != nil {
+				if _, err := io.ReadFull(reader, id[:]); err != nil {
 					return nil, fmt.Errorf("failed to read id (#%d/%d) in list: %w", i, numIds, err)
 				} else {
 					theirItems[id] = struct{}{}
@@ -211,17 +240,22 @@ func (n *Negentropy) reconcileAux(reader *bytes.Reader) ([]byte, error) {
 					if n.Haves != nil {
 						// if we have and they don't, notify client
 						if n.isClient {
-							n.Haves <- item.ID
+							if err := n.emit(n.Haves, item.ID); err != nil {
+								return nil, err
+							}
 						}
 					}
 				}
 			}
 
-			if n.isClient && n.HaveNots != nil {
-				// notify client of what they have and we don't
-				for id := range theirItems {
-					// skip empty strings here because those were marked to be excluded as such in the previous step
-					n.HaveNots <- id
+			if n.isClient {
+				if n.HaveNots != nil {
+					// notify client of what they have and we don't
+					for id := range theirItems {
+						if err := n.emit(n.HaveNots, id); err != nil {
+							return nil, err
+						}
+					}
 				}
 
 				// client got list of ids, it's done, skip
