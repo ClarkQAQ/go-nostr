@@ -167,7 +167,12 @@ func (filter Filter) GetTheoreticalLimit() int {
 			}
 		}
 		if allAreReplaceable {
-			return len(filter.Authors) * len(filter.Kinds)
+			if len(filter.Authors) == 1 && len(filter.Kinds) == 1 && filter.Limit > 1 {
+				// allow queries that really want to return more than one (archived) replaceable for an author
+				return filter.Limit
+			} else {
+				return len(filter.Authors) * len(filter.Kinds)
+			}
 		}
 
 		if len(filter.Tags["d"]) > 0 {
