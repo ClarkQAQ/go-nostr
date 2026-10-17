@@ -114,7 +114,7 @@ func (it *iterator) next() {
 
 type iterators []*iterator
 
-// quickselect reorders the slice just enough to make the top k elements be arranged at the end
+// quickselect reorders the slice just enough to make the top k elements be arranged at the beginning
 // i.e. [1, 700, 25, 312, 44, 28] with k=3 becomes something like [700, 312, 44, 1, 25, 28]
 // in this case it's hardcoded to use the 'last' field of the iterator
 // copied from https://github.com/chrislee87/go-quickselect
