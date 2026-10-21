@@ -306,6 +306,7 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 					reqCtx = context.WithValue(reqCtx, subscriptionIdKey, env.SubscriptionID)
 
 					// handle each filter separately -- dispatching events as they're loaded from databases
+					addedListener := false
 					for _, filter := range env.Filters {
 						err := rl.handleRequest(reqCtx, env.SubscriptionID, ws, filter)
 						if err != nil {
@@ -322,10 +323,17 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 							// is this a bug? maybe, but I don't think anyone is listening for an ID
 							// that hasn't been published yet anywhere -- if yes we can change later
 							rl.addListener(ws, env.SubscriptionID, filter, cancelReqCtx)
+							addedListener = true
 						}
 					}
 
 					ws.WriteJSON(nostr.EOSEEnvelope{SubscriptionID: env.SubscriptionID})
+
+					// if no listener took ownership of the context we must cancel it ourselves,
+					// otherwise it stays attached to the connection context until it disconnects
+					if !addedListener {
+						cancelReqCtx(errors.New("query finished"))
+					}
 				case *nostr.CloseEnvelope:
 					id := string(*env)
 					rl.removeListenerId(ws, id)

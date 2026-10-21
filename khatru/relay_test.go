@@ -392,3 +392,49 @@ func TestBasicRelayFunctionality(t *testing.T) {
 		}
 	})
 }
+
+func TestIDsOnlyRequestContextIsReleased(t *testing.T) {
+	relay := NewRelay()
+	store := &slicestore.SliceStore{}
+	store.Init()
+	relay.UseEventstore(store, 400)
+
+	// capture the context each request is handled with
+	reqCtxs := make(chan context.Context, 2)
+	relay.OnRequest = func(ctx context.Context, filter nostr.Filter) (bool, string) {
+		reqCtxs <- ctx
+		return false, ""
+	}
+
+	server := httptest.NewServer(relay)
+	defer server.Close()
+
+	client, err := nostr.RelayConnect(t.Context(), "ws"+server.URL[4:], nostr.RelayOptions{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// an ids-only query doesn't add a listener, so its context must be canceled after EOSE
+	// instead of lingering attached to the connection context
+	sub, err := client.Subscribe(ctx, nostr.Filter{IDs: []nostr.ID{{1}}}, nostr.SubscriptionOptions{})
+	require.NoError(t, err)
+	<-sub.EndOfStoredEvents
+	idsCtx := <-reqCtxs
+	select {
+	case <-idsCtx.Done():
+	case <-ctx.Done():
+		require.FailNow(t, "context of ids-only request was not canceled")
+	}
+	sub.Unsub()
+
+	// a normal query adds a listener, so its context must stay alive while the subscription is open
+	sub, err = client.Subscribe(ctx, nostr.Filter{Kinds: []nostr.Kind{1}}, nostr.SubscriptionOptions{})
+	require.NoError(t, err)
+	defer sub.Unsub()
+	<-sub.EndOfStoredEvents
+	listenerCtx := <-reqCtxs
+	time.Sleep(100 * time.Millisecond)
+	require.NoError(t, listenerCtx.Err(), "context of live subscription was canceled")
+}
