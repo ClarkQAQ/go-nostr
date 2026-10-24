@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip77/negentropy"
@@ -13,6 +14,60 @@ import (
 type NegentropySession struct {
 	neg           *negentropy.Negentropy
 	postponeClose func()
+	release       func()
+	releaseOnce   sync.Once
+}
+
+func (s *NegentropySession) releaseSlot() {
+	if s.release != nil {
+		s.releaseOnce.Do(s.release)
+	}
+}
+
+// ipSemaphore bounds the number of concurrent negentropy sessions per client IP,
+// across all of that IP's connections.
+type ipSemaphore struct {
+	mu    sync.Mutex
+	limit int
+	inuse map[string]int
+}
+
+func (s *ipSemaphore) acquire(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inuse[ip] >= s.limit {
+		return false
+	}
+	s.inuse[ip]++
+	return true
+}
+
+func (s *ipSemaphore) release(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := s.inuse[ip]; n > 1 {
+		s.inuse[ip] = n - 1
+	} else {
+		delete(s.inuse, ip)
+	}
+}
+
+// tryAcquireChan reserves a slot in a buffered-channel semaphore without blocking.
+func tryAcquireChan(sem chan struct{}) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseChan frees a slot in a buffered-channel semaphore without blocking.
+func releaseChan(sem chan struct{}) {
+	select {
+	case <-sem:
+	default:
+	}
 }
 
 func (rl *Relay) startNegentropySession(ctx context.Context, filter nostr.Filter) (*vector.Vector, error) {

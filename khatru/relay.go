@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -55,9 +56,32 @@ func NewRelay() *Relay {
 		MaxMessageSize: 512000,
 
 		MaxAuthenticatedClients: 8,
+
+		MaxNegentropySessions:       2,
+		MaxNegentropySessionsPerIP:  4,
+		MaxNegentropySessionsGlobal: 256,
 	}
 
 	return rl
+}
+
+// initNegentropyLimits lazily builds the shared per-IP and global negentropy
+// semaphores from the configured limits, so overriding the limits after NewRelay
+// (but before the first websocket) still takes effect.
+func (rl *Relay) initNegentropyLimits() {
+	rl.negentropyInit.Do(func() {
+		global := rl.MaxNegentropySessionsGlobal
+		if global <= 0 {
+			global = 256
+		}
+		rl.negentropyGlobalSem = make(chan struct{}, global)
+
+		perIP := rl.MaxNegentropySessionsPerIP
+		if perIP <= 0 {
+			perIP = 4
+		}
+		rl.negentropyIPSem = &ipSemaphore{limit: perIP, inuse: make(map[string]int)}
+	})
 }
 
 type Relay struct {
@@ -128,6 +152,15 @@ type Relay struct {
 	PingPeriod              time.Duration // Send pings to peer with this period. Must be less than pongWait.
 	MaxMessageSize          int64         // Maximum message size allowed from peer.
 	MaxAuthenticatedClients int
+
+	// NIP-77 negentropy session limits (each session holds a full event vector for the filter).
+	MaxNegentropySessions       int // max concurrent sessions per connection.
+	MaxNegentropySessionsPerIP  int // max concurrent sessions across all connections from one IP.
+	MaxNegentropySessionsGlobal int // max concurrent sessions across the whole relay.
+
+	negentropyInit      sync.Once
+	negentropyGlobalSem chan struct{}
+	negentropyIPSem     *ipSemaphore
 
 	// NIP-40 expiration manager
 	expirationManager *expirationManager

@@ -35,6 +35,13 @@ type WebSocket struct {
 
 	// nip77
 	negentropySessions *xsync.MapOf[string, *NegentropySession]
+	negentropySem      chan struct{}
+}
+
+func (ws *WebSocket) dropNegentropySession(id string) {
+	if old, loaded := ws.negentropySessions.LoadAndDelete(id); loaded {
+		old.releaseSlot()
+	}
 }
 
 func (ws *WebSocket) GetID() string {
