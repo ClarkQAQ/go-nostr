@@ -41,12 +41,13 @@ const (
 	kind_10021 replaceableIndex = 22
 	kind_10027 replaceableIndex = 23
 	kind_10063 replaceableIndex = 24
+	kind_10992 replaceableIndex = 25
 )
 
 type EventResult dataloader.Result[*nostr.Event]
 
 func (sys *System) initializeReplaceableDataloaders() {
-	sys.replaceableLoaders = make([]*dataloader.Loader[nostr.PubKey, nostr.Event], 25)
+	sys.replaceableLoaders = make([]*dataloader.Loader[nostr.PubKey, nostr.Event], 26)
 	sys.replaceableLoaders[kind_0] = sys.createReplaceableDataloader(0)
 	sys.replaceableLoaders[kind_3] = sys.createReplaceableDataloader(3)
 	sys.replaceableLoaders[kind_10000] = sys.createReplaceableDataloader(10000)
@@ -72,6 +73,7 @@ func (sys *System) initializeReplaceableDataloaders() {
 	sys.replaceableLoaders[kind_10021] = sys.createReplaceableDataloader(10021)
 	sys.replaceableLoaders[kind_10027] = sys.createReplaceableDataloader(10027)
 	sys.replaceableLoaders[kind_10063] = sys.createReplaceableDataloader(10063)
+	sys.replaceableLoaders[kind_10992] = sys.createReplaceableDataloader(10992)
 }
 
 func (sys *System) createReplaceableDataloader(kind nostr.Kind) *dataloader.Loader[nostr.PubKey, nostr.Event] {

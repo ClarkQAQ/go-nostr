@@ -348,6 +348,20 @@ func parseFavoriteScrollRef(tag nostr.Tag) (evr EventRef, ok bool) {
 	return evr, true
 }
 
+// FetchInstalledSlashCommandsList fetches the kind:10992 installed slash commands list,
+// which contains pointers to kind:31992 slash command definitions.
+// The returned items only have their Pointer set, use FetchInstalledSlashCommands to also get the definitions.
+func (sys *System) FetchInstalledSlashCommandsList(ctx context.Context, pubkey nostr.PubKey) GenericList[string, SlashCommandRef] {
+	sys.installedSlashCommandsListOnce.Do(func() {
+		if sys.InstalledSlashCommandsListCache == nil {
+			sys.InstalledSlashCommandsListCache = cache_memory.New[GenericList[string, SlashCommandRef]](1000)
+		}
+	})
+
+	gl, _ := fetchGenericList(sys, ctx, pubkey, 10992, kind_10992, parseSlashCommandRef, sys.InstalledSlashCommandsListCache)
+	return gl
+}
+
 func parseEventRef(tag nostr.Tag) (evr EventRef, ok bool) {
 	if len(tag) < 2 {
 		return evr, false

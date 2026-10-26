@@ -71,6 +71,8 @@ type System struct {
 	FavoriteFollowSetsListCache     cache.Cache32[GenericList[string, EventRef]]
 	favoriteScrollsListCacheOnce    sync.Once
 	FavoriteScrollsListCache        cache.Cache32[GenericList[string, EventRef]]
+	installedSlashCommandsListOnce  sync.Once
+	InstalledSlashCommandsListCache cache.Cache32[GenericList[string, SlashCommandRef]]
 	emojiListCacheOnce              sync.Once
 	EmojiListCache                  cache.Cache32[GenericList[string, Emoji]]
 	favoriteRelaysWithSetsCacheOnce sync.Once
