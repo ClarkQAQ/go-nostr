@@ -28,7 +28,7 @@ func (c *Client) MirrorBlob(ctx context.Context, remoteBlobURL string) (*BlobDes
 			evt.Tags = append(evt.Tags, nostr.Tag{"t", "upload"})
 			evt.Tags = append(evt.Tags, nostr.Tag{"x", hhash})
 		})
-	}, bytes.NewReader(bodyBytes), int64(len(bodyBytes)), &bd)
+	}, nil, bytes.NewReader(bodyBytes), int64(len(bodyBytes)), &bd)
 	if err != nil {
 		return nil, fmt.Errorf("failed to mirror blob: %w", err)
 	}

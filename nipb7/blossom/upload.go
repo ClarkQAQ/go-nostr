@@ -39,7 +39,7 @@ func (c *Client) UploadBlob(ctx context.Context, file io.ReadSeeker, contentType
 		return nil, err
 	}
 
-	return c.uploadBlob(ctx, file, size, contentType, func() string {
+	return c.uploadBlob(ctx, file, hash, size, contentType, func() string {
 		return c.authorizationHeader(ctx, func(evt *nostr.Event) {
 			evt.Tags = append(evt.Tags, nostr.Tag{"t", "upload"})
 			evt.Tags = append(evt.Tags, nostr.Tag{"x", nostr.HexEncodeToString(hash[:])})
@@ -66,6 +66,7 @@ func hashBlob(file io.ReadSeeker) (hash [32]byte, size int64, err error) {
 func (c *Client) uploadBlob(
 	ctx context.Context,
 	file io.ReadSeeker,
+	hash [32]byte,
 	size int64,
 	contentType string,
 	addAuthorization func() string,
@@ -74,9 +75,10 @@ func (c *Client) uploadBlob(
 	// a reused keep-alive connection may have been closed by the server in the meantime.
 	// (and we wrap the body so fasthttp doesn't close the file, otherwise we can't seek back)
 	body := io.NopCloser(file)
+	headers := map[string]string{"X-SHA-256": nostr.HexEncodeToString(hash[:])}
 	bd := BlobDescriptor{}
 	for attempt := 1; ; attempt++ {
-		err := c.httpCall(ctx, "PUT", "upload", contentType, addAuthorization, body, size, &bd)
+		err := c.httpCall(ctx, "PUT", "upload", contentType, addAuthorization, headers, body, size, &bd)
 		if err == nil {
 			return &bd, nil
 		}

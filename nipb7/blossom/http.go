@@ -19,6 +19,7 @@ func (c *Client) httpCall(
 	url string,
 	contentType string,
 	addAuthorization func() string,
+	headers map[string]string,
 	body io.Reader,
 	contentSize int64,
 	result any,
@@ -40,6 +41,10 @@ func (c *Client) httpCall(
 		if auth != "" {
 			req.Header.Add("Authorization", auth)
 		}
+	}
+
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 
 	if body != nil {
