@@ -17,9 +17,15 @@ func readAuthorization(r *http.Request) (*nostr.Event, error) {
 		return nil, nil
 	}
 
-	eventj, err := base64.StdEncoding.DecodeString(token[6:])
+	// BUD-11 mandates unpadded base64url, but we also accept standard base64 (padded or not)
+	// for compatibility with clients that use it
+	encoded := strings.TrimRight(token[6:], "=")
+	eventj, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
-		return nil, fmt.Errorf("invalid base64 token")
+		eventj, err = base64.RawStdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("invalid base64 token")
+		}
 	}
 	var evt nostr.Event
 	if err := easyjson.Unmarshal(eventj, &evt); err != nil {

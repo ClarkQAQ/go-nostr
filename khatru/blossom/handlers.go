@@ -54,7 +54,7 @@ func (bs BlossomServer) handleUploadCheck(w http.ResponseWriter, r *http.Request
 func (bs BlossomServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	auth, err := readAuthorization(r)
 	if err != nil {
-		blossomError(w, "invalid \"Authorization\": "+err.Error(), 404)
+		blossomError(w, "invalid \"Authorization\": "+err.Error(), 400)
 		return
 	}
 	if auth == nil {
