@@ -14,17 +14,23 @@ import (
 // Download downloads a file from the media server by its hash
 func (c *Client) Download(ctx context.Context, hash [32]byte) ([]byte, error) {
 	hhash := hex.EncodeToString(hash[:])
+	authHeader := c.authorizationHeader(ctx, func(evt *nostr.Event) {
+		evt.Tags = append(evt.Tags, nostr.Tag{"t", "get"})
+		evt.Tags = append(evt.Tags, nostr.Tag{"x", hhash})
+	})
+	return c.download(ctx, hash, authHeader)
+}
+
+func (c *Client) download(ctx context.Context, hash [32]byte, authHeader string) ([]byte, error) {
+	hhash := hex.EncodeToString(hash[:])
 
 	req, err := http.NewRequestWithContext(ctx, "GET", c.mediaserver+hhash, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-
-	authHeader := c.authorizationHeader(ctx, func(evt *nostr.Event) {
-		evt.Tags = append(evt.Tags, nostr.Tag{"t", "get"})
-		evt.Tags = append(evt.Tags, nostr.Tag{"x", hhash})
-	})
-	req.Header.Add("Authorization", authHeader)
+	if authHeader != "" {
+		req.Header.Add("Authorization", authHeader)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

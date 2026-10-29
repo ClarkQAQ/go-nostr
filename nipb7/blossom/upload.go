@@ -34,30 +34,49 @@ func (c *Client) UploadFilePath(ctx context.Context, filePath string) (*BlobDesc
 
 // Upload uploads a file to the media server
 func (c *Client) UploadBlob(ctx context.Context, file io.ReadSeeker, contentType string) (*BlobDescriptor, error) {
+	hash, size, err := hashBlob(file)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.uploadBlob(ctx, file, size, contentType, func() string {
+		return c.authorizationHeader(ctx, func(evt *nostr.Event) {
+			evt.Tags = append(evt.Tags, nostr.Tag{"t", "upload"})
+			evt.Tags = append(evt.Tags, nostr.Tag{"x", nostr.HexEncodeToString(hash[:])})
+		})
+	})
+}
+
+// hashBlob computes the sha256 and size of file and seeks it back to the start
+func hashBlob(file io.ReadSeeker) (hash [32]byte, size int64, err error) {
 	sha := sha256.New()
-	size, err := io.Copy(sha, file)
+	size, err = io.Copy(sha, file)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read file: %w", err)
+		return hash, 0, fmt.Errorf("failed to read file: %w", err)
 	}
-	hash := sha.Sum(nil)
+	copy(hash[:], sha.Sum(nil))
 
-	_, err = file.Seek(0, 0)
-	if err != nil {
-		return nil, fmt.Errorf("failed to reset file position: %w", err)
+	if _, err := file.Seek(0, 0); err != nil {
+		return hash, 0, fmt.Errorf("failed to reset file position: %w", err)
 	}
 
+	return hash, size, nil
+}
+
+func (c *Client) uploadBlob(
+	ctx context.Context,
+	file io.ReadSeeker,
+	size int64,
+	contentType string,
+	addAuthorization func() string,
+) (*BlobDescriptor, error) {
 	// fasthttp doesn't retry requests with a streamed body, so we do it ourselves:
 	// a reused keep-alive connection may have been closed by the server in the meantime.
 	// (and we wrap the body so fasthttp doesn't close the file, otherwise we can't seek back)
 	body := io.NopCloser(file)
 	bd := BlobDescriptor{}
 	for attempt := 1; ; attempt++ {
-		err = c.httpCall(ctx, "PUT", "upload", contentType, func() string {
-			return c.authorizationHeader(ctx, func(evt *nostr.Event) {
-				evt.Tags = append(evt.Tags, nostr.Tag{"t", "upload"})
-				evt.Tags = append(evt.Tags, nostr.Tag{"x", nostr.HexEncodeToString(hash[:])})
-			})
-		}, body, size, &bd)
+		err := c.httpCall(ctx, "PUT", "upload", contentType, addAuthorization, body, size, &bd)
 		if err == nil {
 			return &bd, nil
 		}
