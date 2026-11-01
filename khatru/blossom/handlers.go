@@ -479,15 +479,19 @@ func (bs BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// determine content type and extension
+	// determine content type and extension the same way we do for uploads:
+	// sniff the body first, then fall back to the declared content type
 	var ext string
-	contentType := resp.Header.Get("Content-Type")
-	if contentType != "" {
-		ext = blossom.GetExtension(contentType)
-	} else if ft, _ := magic.Lookup(body); ft != nil {
+	if ft, _ := magic.Lookup(body); ft != nil {
 		ext = "." + ft.Extension
-	} else if idx := strings.LastIndex(req.URL, "."); idx != -1 {
-		ext = req.URL[idx:]
+	} else if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+		ext = blossom.GetExtension(contentType)
+	} else if idx := strings.LastIndex(parsedURL.Path, "."); idx != -1 {
+		ext = parsedURL.Path[idx:]
+	}
+	mimeType := blossom.GetMIMEType(ext)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
 	}
 
 	// run reject hook if defined
@@ -504,7 +508,7 @@ func (bs BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
 		URL:      bs.ServiceURL + "/" + hhash + ext,
 		SHA256:   hhash,
 		Size:     len(body),
-		Type:     contentType,
+		Type:     mimeType,
 		Uploaded: nostr.Now(),
 	}
 	if err := bs.Store.Keep(r.Context(), bd, auth.PubKey); err != nil {
