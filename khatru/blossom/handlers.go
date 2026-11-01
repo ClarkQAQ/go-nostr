@@ -190,15 +190,22 @@ func (bs BlossomServer) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// the extension in the URL, if any, is what the client expects to be served
+	var requestedExt string
+	if len(spl) == 2 {
+		requestedExt = "." + spl[1]
+	}
+
 	var ext string
 	bd, err := bs.Store.Get(r.Context(), hhash)
 	if err != nil {
 		// can't find the BlobDescriptor, try to get the extension from the URL
-		if len(spl) == 2 {
-			ext = spl[1]
-		}
+		ext = requestedExt
 	} else if bd != nil {
 		ext = blossom.GetExtension(bd.Type)
+	}
+	if ext == "" {
+		ext = requestedExt
 	}
 
 	if nil != bs.RejectGet {
@@ -234,6 +241,11 @@ func (bs BlossomServer) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set("ETag", hhash)
 			w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+			// if the file was requested with a specific extension, serve it
+			// using the content type associated with that extension
+			if mimetype := blossom.GetMIMEType(requestedExt); mimetype != "" {
+				w.Header().Set("Content-Type", mimetype)
+			}
 			name := hhash
 			if ext != "" {
 				name += ext
@@ -266,9 +278,17 @@ func (bs BlossomServer) handleHasBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	contentType := bd.Type
+	if len(spl) == 2 {
+		// the extension in the URL, if any, determines the content type
+		if mimetype := blossom.GetMIMEType("." + spl[1]); mimetype != "" {
+			contentType = mimetype
+		}
+	}
+
 	w.Header().Set("Content-Length", strconv.Itoa(bd.Size))
 	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Content-Type", bd.Type)
+	w.Header().Set("Content-Type", contentType)
 }
 
 func (bs BlossomServer) handleList(w http.ResponseWriter, r *http.Request) {
