@@ -75,7 +75,11 @@ func (c *Client) uploadBlob(
 	// a reused keep-alive connection may have been closed by the server in the meantime.
 	// (and we wrap the body so fasthttp doesn't close the file, otherwise we can't seek back)
 	body := io.NopCloser(file)
-	headers := map[string]string{"X-SHA-256": nostr.HexEncodeToString(hash[:])}
+	hexHash := nostr.HexEncodeToString(hash[:])
+	headers := map[string]string{
+		"X-SHA-256":      hexHash,
+		"Content-Digest": hexHash,
+	}
 	bd := BlobDescriptor{}
 	for attempt := 1; ; attempt++ {
 		err := c.httpCall(ctx, "PUT", "upload", contentType, addAuthorization, headers, body, size, &bd)
