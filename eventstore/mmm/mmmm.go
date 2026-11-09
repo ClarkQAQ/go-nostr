@@ -13,6 +13,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 	"github.com/rs/zerolog"
 )
@@ -35,6 +36,7 @@ type MultiMmapManager struct {
 	mmapfEnd  uint64
 
 	writeMutex sync.Mutex
+	guard      internal.CloseGuard
 	lockfile   *os.File
 
 	lmdbEnv     *lmdb.Env
@@ -173,6 +175,11 @@ func (b *MultiMmapManager) Init() (err error) {
 }
 
 func (b *MultiMmapManager) EnsureLayer(name string) (*IndexingLayer, error) {
+	if !b.guard.Enter() {
+		return nil, internal.ErrClosed
+	}
+	defer b.guard.Exit()
+
 	b.writeMutex.Lock()
 	defer b.writeMutex.Unlock()
 
@@ -240,15 +247,25 @@ func (b *MultiMmapManager) DropLayer(name string) error {
 		return ReadOnly
 	}
 
-	b.writeMutex.Lock()
-	defer b.writeMutex.Unlock()
+	if !b.guard.Enter() {
+		return internal.ErrClosed
+	}
+	defer b.guard.Exit()
 
-	// get layer reference
+	b.writeMutex.Lock()
 	idx := slices.IndexFunc(b.layers, func(il *IndexingLayer) bool { return il.name == name })
 	if idx == -1 {
+		b.writeMutex.Unlock()
 		return fmt.Errorf("layer '%s' doesn't exist", name)
 	}
 	il := b.layers[idx]
+	b.writeMutex.Unlock()
+
+	// wait for operations on this layer to finish, since its lmdb env is closed below
+	il.guard.CloseAndWait()
+
+	b.writeMutex.Lock()
+	defer b.writeMutex.Unlock()
 
 	// remove layer references
 	err := b.lmdbEnv.Update(func(txn *lmdb.Txn) error {
@@ -391,6 +408,11 @@ func (b *MultiMmapManager) releaseLock() {
 }
 
 func (b *MultiMmapManager) Close() {
+	// unmapping or closing envs under a running operation crashes the process with SIGSEGV
+	if !b.guard.CloseAndWait() {
+		return
+	}
+
 	b.lmdbEnv.Close()
 	for _, il := range b.layers {
 		il.Close()

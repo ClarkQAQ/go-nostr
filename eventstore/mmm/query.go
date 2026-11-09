@@ -23,6 +23,11 @@ var tempResultsPool = sync.Pool{
 
 // GetByID returns the event -- if found in this mmm -- and all the IndexingLayers it belongs to.
 func (b *MultiMmapManager) GetByID(id nostr.ID) (*nostr.Event, IndexingLayers) {
+	if !b.guard.Enter() {
+		return nil, nil
+	}
+	defer b.guard.Exit()
+
 	var event *nostr.Event
 	layers := b.queryByIDs([]nostr.ID{id}, func(evt nostr.Event) bool {
 		event = &evt
@@ -93,6 +98,12 @@ func (b *MultiMmapManager) queryByIDs(
 
 func (il *IndexingLayer) QueryEvents(filter nostr.Filter, maxLimit int) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
+		// the read transaction stays open while the caller iterates, so stay registered until then
+		if !il.enter() {
+			return
+		}
+		defer il.exit()
+
 		if filter.IDs != nil {
 			il.mmmm.queryByIDs(filter.IDs, yield, &il.id, false)
 			return

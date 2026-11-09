@@ -7,6 +7,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
@@ -17,6 +18,7 @@ type LMDBBackend struct {
 	MapSize int64
 
 	lmdbEnv    *lmdb.Env
+	guard      internal.CloseGuard
 	extraFlags uint // (for debugging and testing)
 
 	settingsStore   lmdb.DBI
@@ -45,6 +47,10 @@ func (b *LMDBBackend) Init() error {
 }
 
 func (b *LMDBBackend) Close() {
+	// closing the env under a running operation crashes the process with SIGSEGV
+	if !b.guard.CloseAndWait() {
+		return
+	}
 	b.lmdbEnv.Close()
 }
 

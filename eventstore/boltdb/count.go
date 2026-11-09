@@ -95,8 +95,10 @@ func (b *BoltBackend) CountEvents(filter nostr.Filter) (uint32, error) {
 // CountEventsHLL is like CountEvents, but it will build a hyperloglog value while iterating through results,
 // following NIP-45
 func (b *BoltBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *hyperloglog.HyperLogLog, error) {
-	if useCache, _ := b.EnableHLLCacheFor(filter.Kinds[0]); useCache {
-		return b.countEventsHLLCached(filter)
+	if b.EnableHLLCacheFor != nil {
+		if useCache, _ := b.EnableHLLCacheFor(filter.Kinds[0]); useCache {
+			return b.countEventsHLLCached(filter)
+		}
 	}
 
 	var count uint32 = 0
@@ -121,7 +123,7 @@ func (b *BoltBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *
 
 			for {
 				// we already have a k and a v and an err from the cursor setup, so check and use these
-				if !bytes.HasPrefix(it.key, q.prefix) {
+				if !bytes.HasPrefix(it.key, q.prefix) || it.exhausted {
 					// either iteration has errored or we reached the end of this prefix
 					break // stop this cursor and move to the next one
 				}
@@ -134,6 +136,7 @@ func (b *BoltBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *
 				// fetch actual event (we need it regardless because we need the pubkey for the hll)
 				bin := rawBucket.Get(it.currIdPtr)
 				if bin == nil {
+					it.next()
 					continue
 				}
 
@@ -143,7 +146,7 @@ func (b *BoltBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *
 					hll.Add(betterbinary.GetPubKey(bin))
 				} else {
 					// check it against kinds without decoding the entire thing
-					if !slices.Contains(extraKinds, betterbinary.GetKind(bin)) {
+					if extraKinds != nil && !slices.Contains(extraKinds, betterbinary.GetKind(bin)) {
 						it.next()
 						continue
 					}
@@ -155,7 +158,7 @@ func (b *BoltBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *
 					}
 
 					// if there is still a tag to be checked, do it now
-					if !evt.Tags.ContainsAny(extraTagKey, extraTagValues) {
+					if extraTagValues != nil && !evt.Tags.ContainsAny(extraTagKey, extraTagValues) {
 						it.next()
 						continue
 					}
@@ -163,6 +166,8 @@ func (b *BoltBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *
 					count++
 					hll.Add(evt.PubKey)
 				}
+
+				it.next()
 			}
 		}
 

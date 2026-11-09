@@ -7,6 +7,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"fiatjaf.com/nostr/nip45"
 	"fiatjaf.com/nostr/nip45/hyperloglog"
 	"github.com/PowerDNS/lmdb-go/lmdb"
@@ -14,6 +15,11 @@ import (
 )
 
 func (b *LMDBBackend) CountEvents(filter nostr.Filter) (uint32, error) {
+	if !b.guard.Enter() {
+		return 0, internal.ErrClosed
+	}
+	defer b.guard.Exit()
+
 	var count uint32 = 0
 
 	queries, extraAuthors, extraKinds, extraTagKey, extraTagValues, since, err := b.prepareQueries(filter)
@@ -98,8 +104,15 @@ func (b *LMDBBackend) CountEvents(filter nostr.Filter) (uint32, error) {
 // CountEventsHLL is like CountEvents, but it will build a hyperloglog value while iterating through results,
 // following NIP-45
 func (b *LMDBBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *hyperloglog.HyperLogLog, error) {
-	if useCache, _ := b.EnableHLLCacheFor(filter.Kinds[0]); useCache {
-		return b.countEventsHLLCached(filter)
+	if !b.guard.Enter() {
+		return 0, nil, internal.ErrClosed
+	}
+	defer b.guard.Exit()
+
+	if b.EnableHLLCacheFor != nil {
+		if useCache, _ := b.EnableHLLCacheFor(filter.Kinds[0]); useCache {
+			return b.countEventsHLLCached(filter)
+		}
 	}
 
 	var count uint32 = 0
@@ -149,7 +162,7 @@ func (b *LMDBBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *
 					hll.Add(betterbinary.GetPubKey(bin))
 				} else {
 					// check it against kinds without decoding the entire thing
-					if !slices.Contains(extraKinds, betterbinary.GetKind(bin)) {
+					if extraKinds != nil && !slices.Contains(extraKinds, betterbinary.GetKind(bin)) {
 						it.next()
 						continue
 					}
@@ -161,7 +174,7 @@ func (b *LMDBBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *
 					}
 
 					// if there is still a tag to be checked, do it now
-					if !evt.Tags.ContainsAny(extraTagKey, extraTagValues) {
+					if extraTagValues != nil && !evt.Tags.ContainsAny(extraTagKey, extraTagValues) {
 						it.next()
 						continue
 					}
@@ -169,6 +182,8 @@ func (b *LMDBBackend) CountEventsHLL(filter nostr.Filter, offset int) (uint32, *
 					count++
 					hll.Add(evt.PubKey)
 				}
+
+				it.next()
 			}
 		}
 

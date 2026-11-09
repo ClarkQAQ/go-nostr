@@ -14,6 +14,12 @@ import (
 
 func (b *LMDBBackend) QueryEvents(filter nostr.Filter, maxLimit int) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
+		// the read transaction stays open while the caller iterates, so stay registered until then
+		if !b.guard.Enter() {
+			return
+		}
+		defer b.guard.Exit()
+
 		if filter.IDs != nil {
 			// when there are ids we ignore everything else and just fetch the ids
 			if err := b.lmdbEnv.View(func(txn *lmdb.Txn) error {

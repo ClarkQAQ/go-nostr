@@ -5,10 +5,16 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
 func (b *LMDBBackend) DeleteEvent(id nostr.ID) error {
+	if !b.guard.Enter() {
+		return internal.ErrClosed
+	}
+	defer b.guard.Exit()
+
 	return b.lmdbEnv.Update(func(txn *lmdb.Txn) error {
 		return b.delete(txn, id)
 	})

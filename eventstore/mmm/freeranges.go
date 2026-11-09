@@ -12,6 +12,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
@@ -181,6 +182,11 @@ func (b *MultiMmapManager) Defragment(n int) error {
 
 // Defragment a single free range
 func (b *MultiMmapManager) DefragmentOne() error {
+	if !b.guard.Enter() {
+		return internal.ErrClosed
+	}
+	defer b.guard.Exit()
+
 	if b.ReadOnly {
 		return ReadOnly
 	}

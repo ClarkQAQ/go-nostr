@@ -6,10 +6,16 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
 func (b *LMDBBackend) SaveEvent(evt nostr.Event) error {
+	if !b.guard.Enter() {
+		return internal.ErrClosed
+	}
+	defer b.guard.Exit()
+
 	return b.lmdbEnv.Update(func(txn *lmdb.Txn) error {
 		if b.EnableHLLCacheFor != nil {
 			// modify hyperloglog caches relative to this

@@ -6,10 +6,16 @@ import (
 	"runtime"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
 func (il *IndexingLayer) ReplaceEvent(evt nostr.Event) (deleted []nostr.Event, err error) {
+	if !il.enter() {
+		return nil, internal.ErrClosed
+	}
+	defer il.exit()
+
 	if il.mmmm.ReadOnly {
 		return nil, ReadOnly
 	}

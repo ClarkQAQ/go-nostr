@@ -7,10 +7,16 @@ import (
 	"slices"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
 func (il *IndexingLayer) DeleteEvent(id nostr.ID) error {
+	if !il.enter() {
+		return internal.ErrClosed
+	}
+	defer il.exit()
+
 	if il.mmmm.ReadOnly {
 		return ReadOnly
 	}
@@ -90,6 +96,8 @@ func (il *IndexingLayer) delete(
 		}
 		return position{}, false, fmt.Errorf("failed to check if we have the event %x: %w", id, err)
 	}
+	// val may point into a dirty page of this write txn, which the Put below can rewrite in place
+	val = slices.Clone(val)
 
 	// we have this, but do we have it in the current layer?
 	// val is [posb][il_idx][il_idx...]

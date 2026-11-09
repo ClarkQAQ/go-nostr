@@ -12,10 +12,16 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
 func (il *IndexingLayer) SaveEvent(evt nostr.Event) error {
+	if !il.enter() {
+		return internal.ErrClosed
+	}
+	defer il.exit()
+
 	if il.mmmm.ReadOnly {
 		return ReadOnly
 	}

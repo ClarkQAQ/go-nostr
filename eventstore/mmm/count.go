@@ -7,10 +7,16 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
 func (il *IndexingLayer) CountEvents(filter nostr.Filter) (uint32, error) {
+	if !il.enter() {
+		return 0, internal.ErrClosed
+	}
+	defer il.exit()
+
 	var count uint32 = 0
 
 	queries, extraAuthors, extraKinds, extraTagKey, extraTagValues, since, err := il.prepareQueries(filter)

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"fiatjaf.com/nostr/eventstore"
+	"fiatjaf.com/nostr/eventstore/internal"
 	"github.com/PowerDNS/lmdb-go/lmdb"
 )
 
@@ -14,7 +15,8 @@ type IndexingLayer struct {
 	isInitialized bool
 	name          string
 
-	mmmm *MultiMmapManager
+	mmmm  *MultiMmapManager
+	guard internal.CloseGuard
 
 	// this is stored in the knownLayers db as a value, and used to keep track of which layer owns each event
 	id uint16
@@ -131,6 +133,23 @@ func (il *IndexingLayer) Init() error {
 	}
 
 	return nil
+}
+
+// enter registers an operation on this layer, failing if either the layer or its manager is closed
+func (il *IndexingLayer) enter() bool {
+	if !il.mmmm.guard.Enter() {
+		return false
+	}
+	if !il.guard.Enter() {
+		il.mmmm.guard.Exit()
+		return false
+	}
+	return true
+}
+
+func (il *IndexingLayer) exit() {
+	il.guard.Exit()
+	il.mmmm.guard.Exit()
 }
 
 func (il *IndexingLayer) Name() string { return il.name }
