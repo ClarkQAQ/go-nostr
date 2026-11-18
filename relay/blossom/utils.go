@@ -23,28 +23,27 @@ func findTagValue(tags nostr.Tags, key string) (string, bool) {
 }
 
 func parseHashPath(path string) (string, string, bool) {
-	if i := strings.LastIndexByte(path, '/'); i > -1 {
-		path = path[i+1:]
+	hash, extension := splitHashPath(path)
+	if !isValid32ByteHex(hash) {
+		return hash, "", false
 	}
-
-	if i := strings.LastIndexByte(path, '.'); i > -1 {
-		return path[:i], mime.TypeByExtension(path[i:]),
-			isValid32ByteHex(path[:i])
+	if strings.EqualFold(extension, ".tar.gz") {
+		return hash, "application/x-compressed-tar", true
 	}
-
-	return path, "", isValid32ByteHex(path)
+	return hash, mime.TypeByExtension(extension), true
 }
 
 func isHashPath(path string) bool {
-	if i := strings.LastIndexByte(path, '/'); i > -1 {
-		path = path[i+1:]
-	}
+	hash, _ := splitHashPath(path)
+	return isValid32ByteHex(hash)
+}
 
-	if i := strings.IndexByte(path, '.'); i > -1 {
-		path = path[:i]
+func splitHashPath(path string) (hash, extension string) {
+	name := path[strings.LastIndexByte(path, '/')+1:]
+	if i := strings.IndexByte(name, '.'); i >= 0 {
+		return name[:i], name[i:]
 	}
-
-	return isValid32ByteHex(path)
+	return name, ""
 }
 
 func isValid32ByteHex(s string) bool {

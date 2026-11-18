@@ -1,7 +1,7 @@
 go-nostr
 libsecp256k1
 /test
-eventstore/pebbledb2/db/
+eventstore/pebbledb/db/
 .claude/
 .omc/
 .agents/

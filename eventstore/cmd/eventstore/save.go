@@ -24,13 +24,14 @@ var save = &cli.Command{
 	},
 	Action: func(ctx context.Context, c *cli.Command) error {
 		hasError := false
-		var lines chan string
+		lines := getStdinLinesOrFirstArgument(c)
 		if file := c.String("file"); file != "" {
 			lines = getFileLines(file)
-		} else {
-			lines = getStdinLinesOrFirstArgument(c)
 		}
-		for line := range lines {
+		for line, err := range lines {
+			if err != nil {
+				return cli.Exit(err, 123)
+			}
 			var event nostr.Event
 			if err := easyjson.Unmarshal([]byte(line), &event); err != nil {
 				fmt.Fprintf(os.Stderr, "invalid event '%s': %s\n", line, err)
@@ -48,7 +49,7 @@ var save = &cli.Command{
 		}
 
 		if hasError {
-			os.Exit(123)
+			return cli.Exit("", 123)
 		}
 		return nil
 	},

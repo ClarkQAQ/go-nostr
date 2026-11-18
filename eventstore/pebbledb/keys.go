@@ -1,237 +1,213 @@
 package pebbledb
 
 import (
-	"crypto/md5"
 	"encoding/binary"
-	"iter"
-	"math"
+	"errors"
+	"io"
 	"slices"
-	"strconv"
-	"strings"
 
 	"fiatjaf.com/nostr"
-	"github.com/templexxx/xhex"
+	"github.com/cockroachdb/pebble/v2"
 )
 
 const (
-	// maxTimestamp is used to invert timestamps for reverse chronological iteration.
-	// inverted_ts = maxTimestamp - actual_ts
-	// This allows forward iteration to yield results in newest-first order.
-	maxTimestamp = math.MaxUint64
+	pfxLocator     = 'e'
+	pfxBody        = 'v'
+	pfxPubkey      = 'p'
+	pfxPubkeyKnd   = 'c'
+	pfxKind        = 'k'
+	pfxTag         = 't'
+	pfxReplace     = 'r'
+	pfxHLL         = 'H'
+	pfxCounter     = 'N'
+	pfxRevision    = 'R'
+	idLen          = 32
+	tsLen          = 8
+	tailLen        = tsLen + idLen
+	secondsPerDay  = 86400
+	secondsPerHour = 3600
 )
 
-// invertTimestamp converts a timestamp to inverted form for reverse chronological ordering.
-// Forward iteration on inverted timestamps yields newest events first.
-func invertTimestamp(ts nostr.Timestamp) uint64 {
-	return maxTimestamp - uint64(ts)
+func locatorKey(id []byte) []byte         { return append([]byte{pfxLocator}, id...) }
+func bodyKey(ts uint64, id []byte) []byte { return appendTail(timePrefix(), ts, id) }
+func timePrefix() []byte                  { return []byte{pfxBody} }
+func pubkeyPrefix(pk []byte) []byte       { return append([]byte{pfxPubkey}, pk...) }
+
+func pubkeyKindPrefix(pk []byte, kind uint32) []byte {
+	return binary.BigEndian.AppendUint32(append([]byte{pfxPubkeyKnd}, pk...), kind)
 }
 
-// restoreTimestamp converts an inverted timestamp back to the original.
-func restoreTimestamp(inverted uint64) nostr.Timestamp {
-	return nostr.Timestamp(maxTimestamp - inverted)
+func kindPrefix(kind uint32) []byte {
+	return binary.BigEndian.AppendUint32([]byte{pfxKind}, kind)
 }
 
-// indexKey represents an index key with its prefix for iteration bounds.
-type indexKey struct {
-	prefix  []byte
-	fullKey []byte
+func appendString(key []byte, value string) []byte {
+	key = binary.BigEndian.AppendUint32(key, uint32(len(value)))
+	return append(key, value...)
 }
 
-// makeRawKey creates a key for raw event storage: r<id:32>
-func makeRawKey(id nostr.ID) []byte {
-	key := make([]byte, 1+32)
-	key[0] = prefixRaw[0]
-	copy(key[1:], id[:])
+func tagPrefix(name, value string) []byte {
+	return appendString(appendString([]byte{pfxTag}, name), value)
+}
+
+// Plain saves of replaceable kinds also populate this index. Each entry is
+// one version; ReplaceEvent can therefore return every superseded event.
+func replacePrefix(ev *nostr.Event) []byte {
+	key := binary.BigEndian.AppendUint32(append([]byte{pfxReplace}, ev.PubKey[:]...), uint32(ev.Kind))
+	if ev.Kind.IsAddressable() {
+		key = appendString(key, ev.Tags.GetD())
+	}
 	return key
 }
 
-// getIndexKeysForEvent generates all index keys for an event.
-// All index keys end with <inverted_ts:8><id:32> for consistent ordering.
-func getIndexKeysForEvent(evt nostr.Event) iter.Seq[indexKey] {
-	return func(yield func(indexKey) bool) {
-		id := evt.ID[:]
-		invertedTs := make([]byte, 8)
-		binary.BigEndian.PutUint64(invertedTs, invertTimestamp(evt.CreatedAt))
-
-		// Index by created_at (global timeline)
-		// c<inverted_ts:8><id:32>
-		{
-			key := make([]byte, 1+8+32)
-			key[0] = prefixCreatedAt[0]
-			copy(key[1:1+8], invertedTs)
-			copy(key[1+8:], id)
-			if !yield(indexKey{prefix: prefixCreatedAt, fullKey: key}) {
-				return
-			}
-		}
-
-		// Index by kind
-		// k<kind:2><inverted_ts:8><id:32>
-		{
-			key := make([]byte, 1+2+8+32)
-			key[0] = prefixKind[0]
-			binary.BigEndian.PutUint16(key[1:1+2], uint16(evt.Kind))
-			copy(key[1+2:1+2+8], invertedTs)
-			copy(key[1+2+8:], id)
-			if !yield(indexKey{prefix: prefixKind, fullKey: key}) {
-				return
-			}
-		}
-
-		// Index by pubkey
-		// p<pk:32><inverted_ts:8><id:32>
-		{
-			key := make([]byte, 1+32+8+32)
-			key[0] = prefixPubkey[0]
-			copy(key[1:1+32], evt.PubKey[:])
-			copy(key[1+32:1+32+8], invertedTs)
-			copy(key[1+32+8:], id)
-			if !yield(indexKey{prefix: prefixPubkey, fullKey: key}) {
-				return
-			}
-		}
-
-		// Index by pubkey+kind (compound)
-		// x<pk:32><kind:2><inverted_ts:8><id:32>
-		{
-			key := make([]byte, 1+32+2+8+32)
-			key[0] = prefixPubkeyKind[0]
-			copy(key[1:1+32], evt.PubKey[:])
-			binary.BigEndian.PutUint16(key[1+32:1+32+2], uint16(evt.Kind))
-			copy(key[1+32+2:1+32+2+8], invertedTs)
-			copy(key[1+32+2+8:], id)
-			if !yield(indexKey{prefix: prefixPubkeyKind, fullKey: key}) {
-				return
-			}
-		}
-
-		// Index tags
-		for i, tag := range evt.Tags {
-			if len(tag) < 2 || len(tag[0]) != 1 || len(tag[1]) == 0 || len(tag[1]) > 100 {
-				// Not indexable
-				continue
-			}
-
-			// Skip duplicate tags (only index first occurrence)
-			firstIndex := slices.IndexFunc(evt.Tags, func(t nostr.Tag) bool {
-				return len(t) >= 2 && t[0] == tag[0] && t[1] == tag[1]
-			})
-			if firstIndex != i {
-				continue
-			}
-
-			prefix, key := makeTagIndexKey(tag[0], tag[1], invertedTs, id)
-			if !yield(indexKey{prefix: prefix, fullKey: key}) {
-				return
-			}
-		}
-	}
+func appendTail(prefix []byte, ts uint64, id []byte) []byte {
+	key := make([]byte, len(prefix), len(prefix)+tailLen)
+	copy(key, prefix)
+	key = binary.BigEndian.AppendUint64(key, ts)
+	return append(key, id...)
 }
 
-// makeTagIndexKey creates the appropriate tag index key based on tag value format.
-// Returns the prefix and full key.
-func makeTagIndexKey(tagName string, tagValue string, invertedTs []byte, id []byte) ([]byte, []byte) {
-	letterPrefix := byte(int(tagName[0]) % 256)
-
-	// If it's 32 bytes as hex (64 chars), save it as bytes
-	// t<letter:1><tagVal:32><inverted_ts:8><id:32>
-	if len(tagValue) == 64 {
-		key := make([]byte, 1+1+32+8+32)
-		if err := xhex.Decode(key[2:2+32], []byte(tagValue)); err == nil {
-			key[0] = prefixTag32[0]
-			key[1] = letterPrefix
-			copy(key[2+32:2+32+8], invertedTs)
-			copy(key[2+32+8:], id)
-			return prefixTag32, key
+func prefixSuccessor(prefix []byte) []byte {
+	next := slices.Clone(prefix)
+	for i := len(next) - 1; i >= 0; i-- {
+		next[i]++
+		if next[i] != 0 {
+			return next[:i+1]
 		}
 	}
-
-	// If it looks like an "a" tag (kind:pubkey:identifier), use special format
-	// a<letter:1><kind:2><pk:32><d:30><inverted_ts:8><id:32>
-	spl := strings.Split(tagValue, ":")
-	if len(spl) == 3 && len(spl[1]) == 64 {
-		key := make([]byte, 1+1+2+32+30+8+32)
-		if err := xhex.Decode(key[1+1+2:1+1+2+32], []byte(spl[1])); err == nil {
-			if kind, err := strconv.ParseUint(spl[0], 10, 16); err == nil {
-				key[0] = prefixTagAddr[0]
-				key[1] = letterPrefix
-				binary.BigEndian.PutUint16(key[1+1:1+1+2], uint16(kind))
-				// Limit "d" identifier to 30 bytes
-				copy(key[1+1+2+32:1+1+2+32+30], spl[2])
-				copy(key[1+1+2+32+30:1+1+2+32+30+8], invertedTs)
-				copy(key[1+1+2+32+30+8:], id)
-				return prefixTagAddr, key
-			}
-		}
-	}
-
-	// Default: MD5 hash of tag value
-	// m<letter:1><md5:16><inverted_ts:8><id:32>
-	h := md5.New()
-	h.Write([]byte(tagValue))
-	key := make([]byte, 1+1+16+8+32)
-	key[0] = prefixTag[0]
-	key[1] = letterPrefix
-	copy(key[2:2+16], h.Sum(nil))
-	copy(key[2+16:2+16+8], invertedTs)
-	copy(key[2+16+8:], id)
-	return prefixTag, key
+	return nil
 }
 
-// makeTagQueryPrefix creates the prefix for tag queries (without timestamp/id suffix).
-func makeTagQueryPrefix(tagName string, tagValue string) []byte {
-	letterPrefix := byte(int(tagName[0]) % 256)
-
-	// 32-byte hex value
-	if len(tagValue) == 64 {
-		prefix := make([]byte, 1+1+32)
-		if err := xhex.Decode(prefix[2:2+32], []byte(tagValue)); err == nil {
-			prefix[0] = prefixTag32[0]
-			prefix[1] = letterPrefix
-			return prefix
-		}
-	}
-
-	// Addressable reference
-	spl := strings.Split(tagValue, ":")
-	if len(spl) == 3 && len(spl[1]) == 64 {
-		prefix := make([]byte, 1+1+2+32+30)
-		if err := xhex.Decode(prefix[1+1+2:1+1+2+32], []byte(spl[1])); err == nil {
-			if kind, err := strconv.ParseUint(spl[0], 10, 16); err == nil {
-				prefix[0] = prefixTagAddr[0]
-				prefix[1] = letterPrefix
-				binary.BigEndian.PutUint16(prefix[1+1:1+1+2], uint16(kind))
-				copy(prefix[1+1+2+32:1+1+2+32+30], spl[2])
-				return prefix
-			}
-		}
-	}
-
-	// MD5 hash
-	h := md5.New()
-	h.Write([]byte(tagValue))
-	prefix := make([]byte, 1+1+16)
-	prefix[0] = prefixTag[0]
-	prefix[1] = letterPrefix
-	copy(prefix[2:2+16], h.Sum(nil))
-	return prefix
+func timeBounds(prefix []byte, since, until int64) ([]byte, []byte) {
+	return bucketBounds(prefix, uint64(since), uint64(until))
 }
 
-// extractIDFromIndexKey extracts the event ID from an index key.
-// All index keys end with <inverted_ts:8><id:32>.
-func extractIDFromIndexKey(key []byte) nostr.ID {
-	if len(key) < 32 {
-		return nostr.ID{}
+func bucketBounds(prefix []byte, start, end uint64) ([]byte, []byte) {
+	lower := binary.BigEndian.AppendUint64(slices.Clone(prefix), start)
+	if end == ^uint64(0) {
+		return lower, prefixSuccessor(prefix)
 	}
-	return nostr.ID(key[len(key)-32:])
+	return lower, binary.BigEndian.AppendUint64(slices.Clone(prefix), end+1)
 }
 
-// extractTimestampFromIndexKey extracts the timestamp from an index key.
-// All index keys end with <inverted_ts:8><id:32>.
-func extractTimestampFromIndexKey(key []byte) nostr.Timestamp {
-	if len(key) < 40 {
-		return 0
+func indexKeysFor(ev *nostr.Event, indexedTag func(string) bool) [][]byte {
+	ts, id, kind := uint64(ev.CreatedAt), ev.ID[:], uint32(ev.Kind)
+	keys := make([][]byte, 0, 4+len(ev.Tags))
+	keys = append(keys, appendTail(pubkeyPrefix(ev.PubKey[:]), ts, id),
+		appendTail(pubkeyKindPrefix(ev.PubKey[:], kind), ts, id),
+		appendTail(kindPrefix(kind), ts, id))
+	if ev.Kind.IsReplaceable() || ev.Kind.IsAddressable() {
+		keys = append(keys, appendTail(replacePrefix(ev), ts, id))
 	}
-	inverted := binary.BigEndian.Uint64(key[len(key)-40 : len(key)-32])
-	return restoreTimestamp(inverted)
+	seen := make(map[[2]string]struct{})
+	for _, tag := range ev.Tags {
+		if len(tag) < 2 || !indexedTag(tag[0]) {
+			continue
+		}
+		pair := [2]string{tag[0], tag[1]}
+		if _, ok := seen[pair]; ok {
+			continue
+		}
+		seen[pair] = struct{}{}
+		keys = append(keys, appendTail(tagPrefix(tag[0], tag[1]), ts, id))
+	}
+	return keys
+}
+
+const (
+	counterKindDay = iota + 1
+	counterDay
+	counterKindHour
+	counterHour
+	counterAuthorKind
+)
+
+func dayOf(ts int64) uint64  { return uint64(ts) / secondsPerDay }
+func hourOf(ts int64) uint64 { return uint64(ts) / secondsPerHour }
+func kindDayCounterPrefix(kind uint32) []byte {
+	return binary.BigEndian.AppendUint32([]byte{pfxCounter, counterKindDay}, kind)
+}
+func dayCounterPrefix() []byte { return []byte{pfxCounter, counterDay} }
+func kindHourCounterPrefix(kind uint32) []byte {
+	return binary.BigEndian.AppendUint32([]byte{pfxCounter, counterKindHour}, kind)
+}
+func hourCounterPrefix() []byte { return []byte{pfxCounter, counterHour} }
+func pkKindCounterKey(pk []byte, kind uint32) []byte {
+	return binary.BigEndian.AppendUint32(append([]byte{pfxCounter, counterAuthorKind}, pk...), kind)
+}
+func counterKey(prefix []byte, bucket uint64) []byte {
+	return binary.BigEndian.AppendUint64(slices.Clone(prefix), bucket)
+}
+func enc64(n int64) []byte { return binary.BigEndian.AppendUint64(nil, uint64(n)) }
+func dec64(v []byte) int64 { return int64(binary.BigEndian.Uint64(v)) }
+
+func hllKey(tag byte, kind uint32, ref []byte) []byte {
+	return append(binary.BigEndian.AppendUint32([]byte{pfxHLL, tag}, kind), ref...)
+}
+
+func hexDecode32(s string) ([]byte, bool) {
+	if len(s) != 64 {
+		return nil, false
+	}
+	ref, err := nostr.HexDecodeString(s)
+	return ref, err == nil
+}
+
+const (
+	hllDense  = 0
+	hllSparse = 1
+)
+
+// CounterMerger combines signed rollup deltas and sparse NIP-45 register
+// updates during reads and compactions. Its name identifies the disk format.
+var CounterMerger = &pebble.Merger{
+	Name: "nostr-pebbledb3-format4",
+	Merge: func(key, value []byte) (pebble.ValueMerger, error) {
+		if len(key) == 0 {
+			return nil, errors.New("pebbledb: missing merge key")
+		}
+		var m pebble.ValueMerger
+		switch key[0] {
+		case pfxCounter:
+			m = new(counterSum)
+		case pfxHLL:
+			m = new(hllRegisters)
+		default:
+			return nil, errors.New("pebbledb: unknown merge key")
+		}
+		return m, m.MergeNewer(value)
+	},
+}
+
+type counterSum int64
+
+func (m *counterSum) MergeNewer(value []byte) error {
+	if len(value) != 8 {
+		return errors.New("pebbledb: invalid counter delta")
+	}
+	*m += counterSum(dec64(value))
+	return nil
+}
+func (m *counterSum) MergeOlder(value []byte) error          { return m.MergeNewer(value) }
+func (m *counterSum) Finish(bool) ([]byte, io.Closer, error) { return enc64(int64(*m)), nil, nil }
+
+type hllRegisters [256]byte
+
+func (m *hllRegisters) MergeNewer(value []byte) error {
+	switch {
+	case len(value) == 3 && value[0] == hllSparse:
+		i := value[1]
+		m[i] = max(m[i], value[2])
+	case len(value) == 257 && value[0] == hllDense:
+		for i, v := range value[1:] {
+			m[i] = max(m[i], v)
+		}
+	default:
+		return errors.New("pebbledb: invalid HLL operand")
+	}
+	return nil
+}
+func (m *hllRegisters) MergeOlder(value []byte) error { return m.MergeNewer(value) }
+func (m *hllRegisters) Finish(bool) ([]byte, io.Closer, error) {
+	return append([]byte{hllDense}, m[:]...), nil, nil
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,8 +56,7 @@ func detect(dir string) (string, error) {
 }
 
 func getStdin() string {
-	stat, _ := os.Stdin.Stat()
-	if (stat.Mode() & os.ModeCharDevice) == 0 {
+	if isPiped() {
 		read := bytes.NewBuffer(make([]byte, 0, 1000))
 		_, err := io.Copy(read, os.Stdin)
 		if err == nil {
@@ -67,63 +67,44 @@ func getStdin() string {
 }
 
 func isPiped() bool {
-	stat, _ := os.Stdin.Stat()
-	return stat.Mode()&os.ModeCharDevice == 0
+	stat, err := os.Stdin.Stat()
+	return err == nil && stat.Mode()&os.ModeCharDevice == 0
 }
 
-func getStdinLinesOrFirstArgument(c *cli.Command) chan string {
-	// try the first argument
+func getStdinLinesOrFirstArgument(c *cli.Command) iter.Seq2[string, error] {
 	target := c.Args().First()
 	if target != "" {
-		single := make(chan string, 1)
-		single <- target
-		close(single)
-		return single
+		return func(yield func(string, error) bool) { yield(target, nil) }
 	}
-
-	// try the stdin
-	multi := make(chan string)
-	writeStdinLinesOrNothing(multi)
-	return multi
-}
-
-func writeStdinLinesOrNothing(ch chan string) (hasStdinLines bool) {
 	if isPiped() {
-		// piped
-		go func() {
-			scanner := bufio.NewScanner(os.Stdin)
-			scanner.Buffer(make([]byte, 16*1024*1024), 256*1024*1024)
-			for scanner.Scan() {
-				ch <- strings.TrimSpace(scanner.Text())
-			}
-			close(ch)
-		}()
-		return true
-	} else {
-		// not piped
-		return false
+		return scanLines(os.Stdin)
 	}
+	return func(func(string, error) bool) {}
 }
 
-func getFileLines(filename string) chan string {
-	ch := make(chan string)
-	go func() {
+func getFileLines(filename string) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
 		f, err := os.Open(filename)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to open file '%s': %s\n", filename, err)
-			close(ch)
+			yield("", fmt.Errorf("open input file %q: %w", filename, err))
 			return
 		}
 		defer f.Close()
-		scanner := bufio.NewScanner(f)
+		scanLines(f)(yield)
+	}
+}
+
+func scanLines(r io.Reader) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, 16*1024*1024), 256*1024*1024)
 		for scanner.Scan() {
-			ch <- strings.TrimSpace(scanner.Text())
+			if !yield(strings.TrimSpace(scanner.Text()), nil) {
+				return
+			}
 		}
 		if err := scanner.Err(); err != nil {
-			fmt.Fprintf(os.Stderr, "error reading file '%s': %s\n", filename, err)
+			yield("", fmt.Errorf("read input: %w", err))
 		}
-		close(ch)
-	}()
-	return ch
+	}
 }

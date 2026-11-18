@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -23,11 +24,13 @@ func FuzzReplaceableEvents(f *testing.F) {
 		state := fuzzState{value: seed, advance: advance}
 
 		relay := NewRelay()
-		store := &boltdb.BoltBackend{Path: "/tmp/fuzz"}
-		store.Init(context.Background())
-		relay.UseEventstore(store, 4000)
-
+		store := &boltdb.BoltBackend{Path: filepath.Join(t.TempDir(), "events.db")}
+		require.NoError(t, store.Init(t.Context()))
+		// This test checks replacement ordering over the network.
+		store.DB.NoSync = true
 		defer store.Close()
+		defer relay.cancel(nil)
+		relay.UseEventstore(store, 4000)
 
 		// start test server
 		server := httptest.NewServer(relay)

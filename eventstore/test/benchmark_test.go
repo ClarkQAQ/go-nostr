@@ -13,7 +13,6 @@ import (
 	"fiatjaf.com/nostr/eventstore/badgerdb"
 	"fiatjaf.com/nostr/eventstore/boltdb"
 	"fiatjaf.com/nostr/eventstore/pebbledb"
-	pebbledb2 "fiatjaf.com/nostr/eventstore/pebbledb2"
 	"fiatjaf.com/nostr/eventstore/slicestore"
 )
 
@@ -49,31 +48,16 @@ func BenchmarkBadgerDB(b *testing.B) {
 }
 
 func BenchmarkPebbleDB(b *testing.B) {
-	os.RemoveAll(dbpath + "pebble")
-	l, e := pebbledb.NewPebbleBackend(dbpath + "pebble")
-	if e != nil {
-		b.Fatal(e)
+	db, err := pebbledb.OpenDir(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
 	}
-	if e := l.Init(context.Background()); e != nil {
-		b.Fatal(e)
-	}
-	defer l.Close()
-
-	runBenchmarkOn(b, l)
-}
-
-func BenchmarkPebbleDB2(b *testing.B) {
-	os.RemoveAll(dbpath + "pebbledb2")
-	l, e := pebbledb2.OpenDir(dbpath + "pebbledb2")
-	if e != nil {
-		b.Fatal(e)
-	}
-	if e := l.Init(context.Background()); e != nil {
-		b.Fatal(e)
-	}
-	defer l.Close()
-
-	runBenchmarkOn(b, l)
+	b.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			b.Error(err)
+		}
+	})
+	runBenchmarkOn(b, db)
 }
 
 func runBenchmarkOn(b *testing.B, db eventstore.Store) {
@@ -134,20 +118,35 @@ func runBenchmarkOn(b *testing.B, db eventstore.Store) {
 		for q, filter := range filters {
 			b.Run(fmt.Sprintf("q-%d", q), func(b *testing.B) {
 				for i := 0; i < b.N; i++ {
-					_ = db.QueryEvents(context.Background(), filter, 500)
+					for _, err := range db.QueryEvents(context.Background(), filter, 500) {
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
 				}
 			})
 		}
 	})
 
-	b.Run("insert", func(b *testing.B) {
-		evt := nostr.Event{Kind: 788, CreatedAt: nostr.Now(), Content: "blergh", Tags: nostr.Tags{{"t", "spam"}}}
-		if e := evt.Sign(sk4); e != nil {
-			b.Fatal(e)
+	b.Run("insert/unique", func(b *testing.B) {
+		evt := nostr.Event{Kind: 788, Content: "bench unique", Tags: nostr.Tags{{"t", "spam"}}}
+		for b.Loop() {
+			evt.CreatedAt++
+			evt.SetID()
+			if err := db.SaveEvent(context.Background(), evt); err != nil {
+				b.Fatal(err)
+			}
 		}
-		for i := 0; i < b.N; i++ {
-			if e := db.SaveEvent(context.Background(), evt); e != nil && !errors.Is(e, eventstore.ErrDupEvent) {
-				b.Fatal(e)
+	})
+	b.Run("insert/duplicate", func(b *testing.B) {
+		evt := nostr.Event{Kind: 788, CreatedAt: 1, Content: "bench duplicate"}
+		evt.SetID()
+		if err := db.SaveEvent(context.Background(), evt); err != nil {
+			b.Fatal(err)
+		}
+		for b.Loop() {
+			if err := db.SaveEvent(context.Background(), evt); err != nil && !errors.Is(err, eventstore.ErrDupEvent) {
+				b.Fatal(err)
 			}
 		}
 	})

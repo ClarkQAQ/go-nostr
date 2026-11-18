@@ -3,12 +3,60 @@ package betterbinary
 import (
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"fiatjaf.com/nostr"
 	"github.com/kr/pretty"
 	"github.com/mailru/easyjson"
 )
+
+func TestContentBytesAcrossTagLengths(t *testing.T) {
+	for _, tags := range []int{0, 1, 2, 7} {
+		for _, length := range []int{0, 1, 127, MaxContentSize - 1, MaxContentSize} {
+			ev := nostr.Event{Content: strings.Repeat("a", length)}
+			for i := 0; i < tags; i++ {
+				ev.Tags = append(ev.Tags, nostr.Tag{"t", strings.Repeat("x", MaxTagItemSize-i)})
+			}
+			raw := make([]byte, Measure(ev))
+			if err := Marshal(ev, raw); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ContentBytes(raw)
+			if err != nil || string(got) != ev.Content {
+				t.Fatalf("tags=%d content=%d got=%d err=%v", tags, length, len(got), err)
+			}
+			raw[len(raw)-length-2] ^= 1
+			if _, err := ContentBytes(raw); err == nil {
+				t.Fatal("accepted inconsistent stored content length")
+			}
+		}
+	}
+	if _, err := ContentBytes(nil); err == nil {
+		t.Fatal("accepted a missing record")
+	}
+}
+
+func TestTagOffsetsWrapWithinOneTag(t *testing.T) {
+	large := strings.Repeat("z", MaxTagItemSize)
+	for _, tags := range []nostr.Tags{
+		{{"t", large}},
+		{{"t", large, large}, {"p", "after"}},
+	} {
+		ev := nostr.Event{Tags: tags, Content: "tail"}
+		buf := make([]byte, Measure(ev))
+		if err := Marshal(ev, buf); err != nil {
+			t.Fatal(err)
+		}
+		var got nostr.Event
+		if err := Unmarshal(buf, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Content != ev.Content || !slices.EqualFunc(got.Tags, ev.Tags, slices.Equal[nostr.Tag]) {
+			t.Fatal("wrapped tag offsets changed the event during round trip")
+		}
+	}
+}
 
 func TestBaseCase(t *testing.T) {
 	for _, tc := range []struct {

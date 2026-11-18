@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -12,19 +13,19 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/eventstore/boltdb"
+	"fiatjaf.com/nostr/eventstore/pebbledb"
 	"fiatjaf.com/nostr/eventstore/slicestore"
 	"github.com/urfave/cli/v3"
 )
 
-var (
-	db  eventstore.Store
-	end = func() {}
-)
+var db eventstore.Store
 
 var app = &cli.Command{
 	Name:      "eventstore",
-	Usage:     "a CLI for all the eventstore backends",
+	Usage:     "a CLI for Nostr event stores",
 	UsageText: "eventstore -d ./data <query|save|delete> ...",
+	// Let run close the database before main translates errors into exit codes.
+	ExitErrHandler: func(context.Context, *cli.Command, error) {},
 	Flags: []cli.Flag{
 		&cli.StringFlag{
 			Name:     "store",
@@ -35,7 +36,7 @@ var app = &cli.Command{
 		&cli.StringFlag{
 			Name:    "type",
 			Aliases: []string{"t"},
-			Usage:   "store type ('boltdb')",
+			Usage:   "store type (pebbledb, boltdb, or file)",
 		},
 	},
 	Before: func(ctx context.Context, c *cli.Command) (context.Context, error) {
@@ -72,19 +73,33 @@ var app = &cli.Command{
 
 		switch typ {
 		case "boltdb":
-			db = &boltdb.BoltBackend{Path: path}
-		case "file":
-			db = &slicestore.SliceStore{}
-			if err := db.Init(ctx); err != nil {
+			store := &boltdb.BoltBackend{Path: path}
+			if err := store.Init(ctx); err != nil {
+				if store.DB != nil {
+					err = errors.Join(err, store.Close())
+				}
 				return ctx, err
 			}
+			db = store
+		case "pebbledb":
+			store, err := pebbledb.OpenDir(path)
+			if err != nil {
+				return ctx, fmt.Errorf("open Pebble store %q: %w", path, err)
+			}
+			db = store
+		case "file":
+			store := &slicestore.SliceStore{}
+			if err := store.Init(ctx); err != nil {
+				return ctx, err
+			}
+			db = store
 
 			// fill in the slicestore with the data from the file
 			f, err := os.Open(path)
 			if err != nil {
-				log.Printf("failed to file at '%s': %s\n", path, err)
-				os.Exit(3)
+				return ctx, cli.Exit(fmt.Errorf("open JSONL %q: %w", path, err), 3)
 			}
+			defer f.Close()
 			scanner := bufio.NewScanner(f)
 			scanner.Buffer(make([]byte, 16*1024*1024), 256*1024*1024)
 			i := 0
@@ -99,18 +114,13 @@ var app = &cli.Command{
 				i++
 			}
 
-			end = func() {
-				db.Close()
-				f.Close()
+			if err := scanner.Err(); err != nil {
+				return ctx, cli.Exit(fmt.Errorf("read JSONL %q: %w", path, err), 3)
 			}
 		case "":
 			return ctx, fmt.Errorf("couldn't determine store type, you can use --type to specify it manually")
 		default:
 			return ctx, fmt.Errorf("'%s' store type is not supported by this CLI", typ)
-		}
-
-		if err := db.Init(ctx); err != nil {
-			return ctx, err
 		}
 
 		return ctx, nil
@@ -126,10 +136,27 @@ var app = &cli.Command{
 	DefaultCommand: "query-or-save",
 }
 
+func run(ctx context.Context, args []string) (err error) {
+	defer func() {
+		if db != nil {
+			if closeErr := db.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+			db = nil
+		}
+	}()
+	return app.Run(ctx, args)
+}
+
 func main() {
-	defer func() { end() }()
-	if err := app.Run(context.Background(), os.Args); err != nil {
-		fmt.Println(err)
+	if err := run(context.Background(), os.Args); err != nil {
+		if err.Error() != "" {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		var exit cli.ExitCoder
+		if errors.As(err, &exit) {
+			os.Exit(exit.ExitCode())
+		}
 		os.Exit(1)
 	}
 }

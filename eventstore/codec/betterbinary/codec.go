@@ -107,24 +107,16 @@ func Unmarshal(data []byte, evt *nostr.Event) (err error) {
 	evt.Sig = [64]byte(data[81:145])
 
 	const tagbase = 145
-	tagsSectionLength := int(binary.LittleEndian.Uint16(data[tagbase:]))
 	ntags := binary.LittleEndian.Uint16(data[tagbase+2:])
 	evt.Tags = make(nostr.Tags, ntags)
-	prevOffset := 0
-	overflows := 0
+	// Offsets in the jump table are only 16 bits. The tags themselves are
+	// contiguous, even when a single tag crosses multiple 64 KiB boundaries.
+	curr := tagbase + 4 + 2*int(ntags)
 	for t := range evt.Tags {
-		offset := int(binary.LittleEndian.Uint16(data[tagbase+4+t*2:]))
-		if offset < prevOffset {
-			// we've reached the u16 overflow for the tag offsets, so we do this amazing hack
-			overflows++
-		}
-		prevOffset = offset
-		offset += (1 << 16) * overflows
-
-		nitems := int(data[tagbase+offset])
+		nitems := int(data[curr])
+		curr++
 		tag := make(nostr.Tag, nitems)
 
-		curr := tagbase + offset + 1
 		for i := range tag {
 			length := int(binary.LittleEndian.Uint16(data[curr:]))
 			tag[i] = string(data[curr+2 : curr+2+length])
@@ -133,9 +125,8 @@ func Unmarshal(data []byte, evt *nostr.Event) (err error) {
 		evt.Tags[t] = tag
 	}
 
-	tagsSectionLength += (1 << 16) * overflows
-	contentLength := int(binary.LittleEndian.Uint16(data[tagbase+tagsSectionLength:]))
-	evt.Content = string(data[tagbase+tagsSectionLength+2 : tagbase+tagsSectionLength+2+contentLength])
+	contentLength := int(binary.LittleEndian.Uint16(data[curr:]))
+	evt.Content = string(data[curr+2 : curr+2+contentLength])
 
 	return err
 }

@@ -8,9 +8,38 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore/pebbledb"
 	"fiatjaf.com/nostr/eventstore/slicestore"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPebbleDuplicateSkipsBroadcast(t *testing.T) {
+	store, err := pebbledb.OpenDir(t.TempDir())
+	require.NoError(t, err)
+	defer store.Close()
+	rl := NewRelay()
+	defer rl.cancel(nil)
+	rl.UseEventstore(store, 100)
+
+	ev := nostr.Event{Kind: 1, CreatedAt: 123, Content: "broadcast once"}
+	ev.SetID()
+	saves := 0
+	rl.OnEventSaved = func(_ context.Context, saved nostr.Event) {
+		require.Equal(t, ev.ID, saved.ID)
+		saves++
+	}
+
+	skip, err := rl.AddEvent(t.Context(), ev)
+	require.NoError(t, err)
+	require.False(t, skip)
+	skip, err = rl.AddEvent(t.Context(), ev)
+	require.NoError(t, err)
+	require.True(t, skip)
+	require.Equal(t, 1, saves)
+	n, err := store.CountEvents(t.Context(), nostr.Filter{Search: "broadcast"})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}
 
 func TestBasicRelayFunctionality(t *testing.T) {
 	// setup relay with in-memory store

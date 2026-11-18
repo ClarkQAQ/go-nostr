@@ -16,11 +16,15 @@ var delete_ = &cli.Command{
 	Description: "takes an id either as an argument or reads a stream of ids from stdin and deletes them from the currently open eventstore.",
 	Action: func(ctx context.Context, c *cli.Command) error {
 		hasError := false
-		for line := range getStdinLinesOrFirstArgument(c) {
+		for line, err := range getStdinLinesOrFirstArgument(c) {
+			if err != nil {
+				return cli.Exit(err, 123)
+			}
 			id, err := nostr.IDFromHex(line)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "invalid id '%s': %s\n", line, err)
 				hasError = true
+				continue
 			}
 
 			if err := db.DeleteEvent(ctx, id); err != nil {
@@ -30,7 +34,7 @@ var delete_ = &cli.Command{
 		}
 
 		if hasError {
-			os.Exit(123)
+			return cli.Exit("", 123)
 		}
 		return nil
 	},

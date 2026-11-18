@@ -79,6 +79,17 @@ func TestParseHashPath(t *testing.T) {
 			wantMimeType: "application/x-compressed-tar",
 			wantOk:       true,
 		},
+		{
+			input:        "/path/" + validHashLower + ".TAR.GZ",
+			wantHash:     validHashLower,
+			wantMimeType: "application/x-compressed-tar",
+			wantOk:       true,
+		},
+		{
+			input:    "/path/" + validHashLower,
+			wantHash: validHashLower,
+			wantOk:   true,
+		},
 	}
 
 	for _, tt := range tests {

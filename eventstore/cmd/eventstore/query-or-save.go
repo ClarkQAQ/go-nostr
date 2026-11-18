@@ -27,11 +27,11 @@ var queryOrSave = &cli.Command{
 		if json.Unmarshal([]byte(line), e) == nil && e.ID != nostr.ZeroID {
 			return doSave(ctx, line, *e)
 		}
-		if json.Unmarshal([]byte(line), re) == nil {
-			return doQuery(ctx, &re.Filters[0])
+		if json.Unmarshal([]byte(line), re) == nil && len(re.Filters) > 0 {
+			return doQuery(ctx, re.Filters[0], 1_000_000)
 		}
 		if json.Unmarshal([]byte(line), f) == nil && len(f.String()) > 2 {
-			return doQuery(ctx, f)
+			return doQuery(ctx, *f, 1_000_000)
 		}
 
 		return fmt.Errorf("couldn't parse input '%s'", line)
@@ -43,12 +43,5 @@ func doSave(ctx context.Context, line string, evt nostr.Event) error {
 		return fmt.Errorf("failed to save event '%s': %s", line, err)
 	}
 	fmt.Fprintf(os.Stderr, "saved %s", evt.ID)
-	return nil
-}
-
-func doQuery(ctx context.Context, f *nostr.Filter) error {
-	for evt := range db.QueryEvents(ctx, *f, 1_000_000) {
-		fmt.Println(evt)
-	}
 	return nil
 }

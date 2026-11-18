@@ -1,392 +1,668 @@
 package pebbledb
 
 import (
+	"bytes"
+	"cmp"
+	"container/heap"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"iter"
-	"log"
+	"math"
 	"slices"
+	"strings"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
-	"fiatjaf.com/nostr/eventstore/internal"
-	"fiatjaf.com/nostr/eventstore/searcher"
 	"github.com/cockroachdb/pebble/v2"
 )
 
-// queryPlan represents a planned query with bounds.
-type queryPlan struct {
-	index      int
-	lowerBound []byte // Inclusive lower bound for iteration
-	upperBound []byte // Exclusive upper bound for iteration
-}
+var errSearchFanout = errors.New("pebbledb: too many overlapping search segments")
 
-// iterState tracks the state of an index iterator.
-type iterState struct {
-	iter      *pebble.Iterator
-	plan      queryPlan
-	exhausted bool
-	currentID nostr.ID
-	currentTs nostr.Timestamp
-}
-
-// QueryEvents returns events matching the filter in reverse chronological order.
-func (b *PebbleBackend) QueryEvents(ctx context.Context, filter nostr.Filter, maxLimit int) iter.Seq2[nostr.Event, error] {
+// QueryEvents opens a single snapshot when iteration begins. Breaking the
+// iteration releases its snapshot and all index cursors immediately.
+func (s *PebbleStore) QueryEvents(ctx context.Context, f nostr.Filter, maxLimit int) iter.Seq2[nostr.Event, error] {
 	return func(yield func(nostr.Event, error) bool) {
-		// Handle ID-based queries specially (direct lookup)
-		if filter.IDs != nil {
-			b.queryByIDs(filter.IDs, yield)
-			return
-		}
-
-		// Calculate effective limit
-		if tlimit := filter.GetTheoreticalLimit(); tlimit == 0 {
-			return
-		} else if tlimit < maxLimit {
-			maxLimit = tlimit
-		}
-
-		// Plan and execute the query
-		if err := b.query(filter, maxLimit, yield); err != nil {
-			log.Printf("pebble: query error: %s\n", err)
-		}
-	}
-}
-
-// queryByIDs fetches events directly by their IDs.
-func (b *PebbleBackend) queryByIDs(ids []nostr.ID, yield func(nostr.Event, error) bool) {
-	for _, id := range ids {
-		rawKey := makeRawKey(id)
-		bin, closer, err := b.DB.Get(rawKey)
+		snap, closeRead, err := s.readSnapshot(ctx)
 		if err != nil {
-			continue
-		}
-
-		// Copy before closing
-		binCopy := make([]byte, len(bin))
-		copy(binCopy, bin)
-		closer.Close()
-
-		var evt nostr.Event
-		if err := betterbinary.Unmarshal(binCopy, &evt); err != nil {
-			continue
-		}
-
-		if !yield(evt, nil) {
+			yield(nostr.Event{}, err)
 			return
 		}
-	}
-}
-
-// query executes a planned query against the database.
-func (b *PebbleBackend) query(filter nostr.Filter, limit int, yield func(nostr.Event, error) bool) error {
-	// Plan the query
-	plans, extraAuthors, extraKinds, extraTagKey, extraTagValues, extraSearch, sinceTs, untilTs := b.planQuery(filter)
-
-	// Use snapshot for consistent reads
-	snap := b.DB.NewSnapshot()
-	defer snap.Close()
-
-	// Create iterators for each query plan
-	iters := make([]*iterState, 0, len(plans))
-	defer func() {
-		for _, it := range iters {
-			if it.iter != nil {
-				it.iter.Close()
-			}
+		defer closeRead()
+		s.stats.queries.Add(1)
+		if f.LimitZero {
+			return
 		}
-	}()
-
-	// Initialize iterators
-	for _, plan := range plans {
-		piter, err := snap.NewIter(&pebble.IterOptions{
-			LowerBound: plan.lowerBound,
-			UpperBound: plan.upperBound,
+		limit, clamp := f.Limit, maxLimit
+		if clamp == 0 {
+			clamp = s.opts.MaxLimit
+		}
+		if clamp > 0 && (limit <= 0 || limit > clamp) {
+			limit = clamp
+		}
+		q := newQuery(s, snap, ctx, f)
+		defer q.record()
+		stopped := false
+		err = q.walk(true, func(ev nostr.Event) bool {
+			stopped = !yield(ev, nil)
+			if limit > 0 {
+				limit--
+				stopped = stopped || limit == 0
+			}
+			return !stopped
 		})
-		if err != nil {
-			continue
+		if err != nil && !stopped {
+			yield(nostr.Event{}, err)
 		}
-
-		it := &iterState{iter: piter, plan: plan}
-
-		// Position at first valid entry
-		if !piter.First() {
-			piter.Close()
-			continue
-		}
-
-		// Extract initial position
-		it.currentID = extractIDFromIndexKey(piter.Key())
-		it.currentTs = extractTimestampFromIndexKey(piter.Key())
-
-		iters = append(iters, it)
 	}
+}
 
-	if len(iters) == 0 {
-		return nil
+// CountEvents returns the exact number of matches independently of Limit.
+func (s *PebbleStore) CountEvents(ctx context.Context, f nostr.Filter) (int64, error) {
+	snap, closeRead, err := s.readSnapshot(ctx)
+	if err != nil {
+		return 0, err
 	}
-
-	// Track seen IDs to avoid duplicates
-	emitted := 0
-
-	// Main iteration loop - merge results from all iterators
-	for len(iters) > 0 && (limit == 0 || emitted < limit) {
-		// Find iterator with newest timestamp
-		bestIdx := 0
-		for i := 1; i < len(iters); i++ {
-			if iters[i].currentTs > iters[bestIdx].currentTs {
-				bestIdx = i
-			}
-		}
-
-		best := iters[bestIdx]
-		id := best.currentID
-		ts := best.currentTs
-
-		// Advance the best iterator
-		if !best.iter.Next() {
-			best.exhausted = true
-		} else {
-			best.currentID = extractIDFromIndexKey(best.iter.Key())
-			best.currentTs = extractTimestampFromIndexKey(best.iter.Key())
-		}
-
-		// Check timestamp bounds
-		if sinceTs > 0 && ts < sinceTs {
-			best.exhausted = true
-		}
-		if untilTs > 0 && ts > untilTs {
-			// Skip this event but don't exhaust iterator
-			if best.exhausted {
-				iters = removeIter(iters, bestIdx)
-			}
-			continue
-		}
-
-		// Remove exhausted iterators
-		if best.exhausted {
-			iters = removeIter(iters, bestIdx)
-		}
-
-		// Fetch the actual event
-		rawKey := makeRawKey(id)
-		bin, closer, err := snap.Get(rawKey)
-		if err != nil {
-			continue
-		}
-
-		// Fast path: check pubkey/kind without full unmarshal
-		if extraAuthors != nil {
-			pk := betterbinary.GetPubKey(bin)
-			if !slices.Contains(extraAuthors, pk) {
-				closer.Close()
-				continue
-			}
-		}
-		if extraKinds != nil {
-			k := betterbinary.GetKind(bin)
-			if !slices.Contains(extraKinds, k) {
-				closer.Close()
-				continue
-			}
-		}
-
-		// Full unmarshal for remaining checks
-		var evt nostr.Event
-		if err := betterbinary.Unmarshal(bin, &evt); err != nil {
-			closer.Close()
-			continue
-		}
-
-		closer.Close()
-
-		// Check extra tag filter
-		if extraTagValues != nil && !evt.Tags.ContainsAny(extraTagKey, extraTagValues) {
-			continue
-		}
-
-		// Check search filter
-		if extraSearch != nil && !extraSearch.Contains(evt.Content) {
-			continue
-		}
-
-		// Emit the event
-		if !yield(evt, nil) {
-			return nil
-		}
-		emitted++
+	defer closeRead()
+	s.stats.counts.Add(1)
+	q := newQuery(s, snap, ctx, f)
+	defer q.record()
+	if q.empty {
+		return 0, nil
 	}
+	if n, ok, err := q.countCounters(); ok {
+		return n, err
+	}
+	var n int64
+	err = q.walk(false, func(nostr.Event) bool {
+		n++
+		return true
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
 
+type query struct {
+	s             *PebbleStore
+	snap          *pebble.Snapshot
+	ctx           context.Context
+	f             nostr.Filter
+	pattern       string
+	lo, hi        uint64
+	empty         bool
+	scanned       int64
+	authorSet     map[nostr.PubKey]struct{}
+	counting      bool
+	authorsOnly   bool
+	searchBodies  *pebble.Iterator
+	searchBodyKey [1 + tailLen]byte
+}
+
+func unique[T comparable](in []T) []T {
+	if len(in) < 2 {
+		return in
+	}
+	seen := make(map[T]struct{}, len(in))
+	out := make([]T, 0, len(in))
+	for _, v := range in {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func newQuery(s *PebbleStore, snap *pebble.Snapshot, ctx context.Context, f nostr.Filter) *query {
+	q := &query{s: s, snap: snap, ctx: ctx, lo: uint64(max(f.Since, 0)), hi: math.MaxInt64}
+	if f.Until > 0 {
+		q.hi = uint64(f.Until)
+	}
+	q.empty = len(f.Search) > maxContentBytes || f.Until < 0 || q.hi < q.lo || (f.IDs != nil && len(f.IDs) == 0) ||
+		(f.Authors != nil && len(f.Authors) == 0) || (f.Kinds != nil && len(f.Kinds) == 0)
+	f.IDs = unique(f.IDs)
+	f.Authors = unique(f.Authors)
+	f.Kinds = unique(f.Kinds)
+	if len(f.Tags) > 0 {
+		tags := make(nostr.TagMap, len(f.Tags))
+		for name, vals := range f.Tags {
+			if len(vals) == 0 {
+				q.empty = true
+			}
+			tags[name] = unique(vals)
+		}
+		f.Tags = tags
+	}
+	q.f = f
+	if !q.empty {
+		q.pattern = foldASCII(f.Search)
+	}
+	return q
+}
+
+func (q *query) step() error {
+	if err := q.ctx.Err(); err != nil {
+		return err
+	}
+	if q.scanned >= int64(q.s.opts.MaxScanKeys) {
+		return ErrScanBudgetExceeded
+	}
+	q.scanned++
 	return nil
 }
 
-// planQuery creates query plans based on the filter.
-// Returns: plans, extraAuthors, extraKinds, extraTagKey, extraTagValues, since, until
-func (b *PebbleBackend) planQuery(filter nostr.Filter) (
-	plans []queryPlan,
-	extraAuthors []nostr.PubKey,
-	extraKinds []nostr.Kind,
-	extraTagKey string,
-	extraTagValues []string,
-	extraSearch *searcher.Searcher,
-	since nostr.Timestamp,
-	until nostr.Timestamp,
-) {
-	// Set time bounds
-	since = filter.Since
-	until = filter.Until
+func (q *query) record() { q.s.stats.scanned.Add(q.scanned) }
 
-	// With inverted timestamps: newer events have SMALLER inverted timestamps
-	// Key ordering: newest (smallest inverted_ts) ... oldest (largest inverted_ts)
-	//
-	// For forward iteration to yield events newest-first:
-	// - Start at inverted(until) if until is set, otherwise start at 0 (newest possible)
-	// - End at inverted(since) if since is set, otherwise end at maxTimestamp (oldest possible)
-	//
-	// LowerBound is INCLUSIVE, UpperBound is EXCLUSIVE
-	// So: LowerBound = inverted(until), UpperBound = inverted(since) + 1 (or use prefix increment)
-
-	var invertedLower uint64 = 0            // Default: start from newest (inverted_ts = 0)
-	var invertedUpper uint64 = maxTimestamp // Default: end at oldest (inverted_ts = max)
-
-	if until > 0 {
-		invertedLower = invertTimestamp(until)
+func (q *query) walk(needEvent bool, yield func(nostr.Event) bool) error {
+	q.counting = !needEvent
+	if q.empty {
+		return nil
 	}
-	if since > 0 {
-		invertedUpper = invertTimestamp(since)
+	if len(q.f.IDs) > 0 {
+		return q.ids(yield)
 	}
-
-	if filter.Search != "" {
-		extraSearch = searcher.NewSearcher(filter.Search)
-	}
-
-	// Try tag-based query first
-	if len(filter.Tags) > 0 {
-		tagKey, tagValues, goodness := internal.ChooseNarrowestTag(filter)
-
-		// Use tag index if it's selective enough or we have nothing better
-		if goodness >= 2 || (len(filter.Authors) == 0 && len(filter.Kinds) == 0) {
-			plans = make([]queryPlan, len(tagValues))
-			for i, value := range tagValues {
-				prefix := makeTagQueryPrefix(tagKey, value)
-				plans[i] = queryPlan{
-					index:      i,
-					lowerBound: appendTimestampBound(prefix, invertedLower),
-					upperBound: appendUpperBound(prefix, invertedUpper),
-				}
-			}
-
-			if filter.Kinds != nil {
-				extraKinds = slices.Clone(filter.Kinds)
-			}
-			if filter.Authors != nil {
-				extraAuthors = slices.Clone(filter.Authors)
-			}
-
-			remainingTags := internal.CopyMapWithoutKey(filter.Tags, tagKey)
-			if len(remainingTags) > 0 {
-				extraTagKey, extraTagValues, _ = internal.ChooseNarrowestTag(nostr.Filter{Tags: remainingTags})
-			}
-
-			return
+	var driving string
+	var tagValues []string
+	for name, values := range q.f.Tags {
+		if !q.s.indexedTag(name) {
+			continue
+		}
+		if tagValues == nil || len(values) < len(tagValues) || (len(values) == len(tagValues) && name < driving) {
+			driving, tagValues = name, values
 		}
 	}
-
-	if len(filter.Authors) > 0 {
-		if len(filter.Kinds) == 0 {
-			plans = make([]queryPlan, len(filter.Authors))
-			for i, pk := range filter.Authors {
-				prefix := make([]byte, 1+32)
-				prefix[0] = prefixPubkey[0]
-				copy(prefix[1:], pk[:])
-				plans[i] = queryPlan{
-					index:      i,
-					lowerBound: appendTimestampBound(prefix, invertedLower),
-					upperBound: appendUpperBound(prefix, invertedUpper),
+	f := q.f
+	var prefixes [][]byte
+	switch {
+	case len(f.Authors) > 0 && (tagValues == nil || len(f.Authors) <= len(tagValues)) &&
+		(len(f.Authors) <= 64 || len(f.Kinds) == 0 || len(f.Kinds) >= len(f.Authors)):
+		if len(f.Authors) > q.s.opts.MaxScanKeys {
+			return ErrScanBudgetExceeded
+		}
+		// Avoid a Cartesian product of open iterators for a broad kind list.
+		if len(f.Kinds) > 0 && len(f.Kinds) <= max(1, 64/len(f.Authors)) &&
+			len(f.Kinds) <= q.s.opts.MaxScanKeys/len(f.Authors) {
+			for _, author := range f.Authors {
+				for _, kind := range f.Kinds {
+					prefixes = append(prefixes, pubkeyKindPrefix(author[:], uint32(kind)))
 				}
+			}
+			f.Kinds = nil
+		} else {
+			for _, author := range f.Authors {
+				prefixes = append(prefixes, pubkeyPrefix(author[:]))
+			}
+		}
+		f.Authors = nil
+	case tagValues != nil:
+		if len(tagValues) > q.s.opts.MaxScanKeys {
+			return ErrScanBudgetExceeded
+		}
+		for _, v := range tagValues {
+			prefixes = append(prefixes, tagPrefix(driving, v))
+		}
+		f.Tags = make(nostr.TagMap, len(q.f.Tags)-1)
+		for name, vs := range q.f.Tags {
+			if name != driving {
+				f.Tags[name] = vs
+			}
+		}
+	case q.pattern != "":
+		return q.search(f, yield)
+	case len(f.Kinds) > 0:
+		if len(f.Kinds) > q.s.opts.MaxScanKeys {
+			return ErrScanBudgetExceeded
+		}
+		for _, kind := range f.Kinds {
+			prefixes = append(prefixes, kindPrefix(uint32(kind)))
+		}
+		f.Kinds = nil
+	default:
+		return q.timeline(f, nil, yield)
+	}
+	return q.indexes(prefixes, f, yield)
+}
+
+// Most indexed short literals occur verbatim. For mixed-case matches,
+// compare folded candidate bytes in place instead of copying the full body.
+func containsInlineLiteral(text, pattern string) bool {
+	if len(pattern) < 2 || len(pattern) > 32 {
+		return containsFolded(text, pattern)
+	}
+	if strings.Contains(text, pattern) {
+		return true
+	}
+	if len(pattern) > len(text) {
+		return false
+	}
+	hasLetter := false
+	for i := range len(pattern) {
+		if b := pattern[i]; b >= 'a' && b <= 'z' {
+			hasLetter = true
+			break
+		}
+	}
+	if !hasLetter {
+		return false
+	}
+	last := len(pattern) - 1
+	for i := 0; i+len(pattern) <= len(text); i++ {
+		if segmentFold(text[i]) != pattern[0] || segmentFold(text[i+last]) != pattern[last] {
+			continue
+		}
+		j := 1
+		for j < last && segmentFold(text[i+j]) == pattern[j] {
+			j++
+		}
+		if j == last {
+			return true
+		}
+	}
+	return false
+}
+
+func hasResidual(f nostr.Filter) bool {
+	return len(f.Authors) > 0 || len(f.Kinds) > 0 || len(f.Tags) > 0
+}
+
+// Decode predicates before materializing a chunked result. Count and
+// rejected candidates only visit chunks needed by the literal matcher.
+func (q *query) matchStored(value []byte, f nostr.Filter) (ev nostr.Event, matched bool, err error) {
+	raw, d, err := splitStoredBody(value)
+	if err != nil {
+		return ev, false, err
+	}
+	q.s.stats.loaded.Add(1)
+	needContent := !q.counting && !q.authorsOnly
+	if !needContent && len(f.Tags) == 0 {
+		if len(raw) < 81 {
+			return ev, false, errors.New("pebbledb: truncated event header")
+		}
+		ev.PubKey = betterbinary.GetPubKey(raw)
+		ev.Kind = betterbinary.GetKind(raw)
+		if q.pattern != "" && d.size == 0 {
+			contents, err := betterbinary.ContentBytes(raw)
+			if err != nil {
+				return ev, false, err
+			}
+			ev.Content = string(contents)
+		}
+	} else if err := betterbinary.Unmarshal(raw, &ev); err != nil {
+		return ev, false, err
+	}
+	if !q.matchesFields(ev, f) {
+		return ev, false, nil
+	}
+	if q.pattern != "" {
+		if d.size == 0 {
+			if !containsInlineLiteral(ev.Content, q.pattern) {
+				return ev, false, nil
 			}
 		} else {
-			plans = make([]queryPlan, len(filter.Authors)*len(filter.Kinds))
-			idx := 0
-			for _, pk := range filter.Authors {
-				for _, kind := range filter.Kinds {
-					prefix := make([]byte, 1+32+2)
-					prefix[0] = prefixPubkeyKind[0]
-					copy(prefix[1:1+32], pk[:])
-					binary.BigEndian.PutUint16(prefix[1+32:], uint16(kind))
-					plans[idx] = queryPlan{
-						index:      idx,
-						lowerBound: appendTimestampBound(prefix, invertedLower),
-						upperBound: appendUpperBound(prefix, invertedUpper),
-					}
-					idx++
+			matches, err := largeContains(q.ctx, q.snap, d, q.pattern, q.step)
+			if err != nil || !matches {
+				return ev, false, err
+			}
+		}
+	}
+	if needContent && d.size != 0 {
+		ev.Content, err = materializeLarge(q.ctx, q.snap, d)
+	}
+	return ev, err == nil, err
+}
+
+func (q *query) accept(value []byte, f nostr.Filter, yield func(nostr.Event) bool) (bool, error) {
+	ev, matched, err := q.matchStored(value, f)
+	if err != nil {
+		return false, err
+	}
+	return !matched || yield(ev), nil
+}
+
+func (q *query) fetch(ts uint64, id nostr.ID, rev *uint64, f nostr.Filter, yield func(nostr.Event) bool) (bool, error) {
+	if rev != nil {
+		// Refs arrive in descending body-key order. Reuse the snapshot's
+		// iterator and its SST readers across the candidate stream.
+		if q.searchBodies == nil {
+			lower, upper := timeBounds(timePrefix(), int64(q.lo), int64(q.hi))
+			it, err := q.snap.NewIterWithContext(q.ctx, &pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+			if err != nil {
+				return false, err
+			}
+			q.searchBodies = it
+			q.searchBodyKey[0] = pfxBody
+		}
+		key := q.searchBodyKey[:]
+		binary.BigEndian.PutUint64(key[1:], ts)
+		copy(key[9:], id[:])
+		it := q.searchBodies
+		if !it.SeekGE(key) || !bytes.Equal(it.Key(), key) {
+			return true, it.Error()
+		}
+		value, err := it.ValueAndErr()
+		if err != nil {
+			return false, err
+		}
+		if len(value) < 8 {
+			return false, errors.New("pebbledb: truncated body revision")
+		}
+		if binary.BigEndian.Uint64(value) != *rev {
+			return true, nil
+		}
+		return q.accept(value, f, yield)
+	}
+	val, closer, err := q.snap.Get(bodyKey(ts, id[:]))
+	if err != nil {
+		return false, err
+	}
+	ev, matched, err := q.matchStored(val, f)
+	closeErr := closer.Close()
+	if err != nil {
+		return false, err
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	return !matched || yield(ev), nil
+}
+
+func (q *query) matchesFields(ev nostr.Event, f nostr.Filter) bool {
+	// A broad author disjunction may instead drive from a small kind list.
+	// Prepare its residual membership check once on the first candidate.
+	if len(f.Authors) > 64 {
+		if q.authorSet == nil {
+			q.authorSet = make(map[nostr.PubKey]struct{}, len(f.Authors))
+			for _, author := range f.Authors {
+				q.authorSet[author] = struct{}{}
+			}
+		}
+		if _, ok := q.authorSet[ev.PubKey]; !ok {
+			return false
+		}
+		f.Authors = nil
+	}
+	return f.MatchesIgnoringTimestampConstraints(ev)
+}
+
+func (q *query) search(f nostr.Filter, yield func(nostr.Event) bool) (result error) {
+	defer func() {
+		if q.searchBodies != nil {
+			if err := q.searchBodies.Close(); result == nil {
+				result = err
+			}
+			q.searchBodies = nil
+		}
+	}()
+	var firstErr error
+	var last nostr.ID
+	var lastTs uint64
+	haveLast := false
+	err := q.s.searchCandidates(q.ctx, q.snap, q.pattern, q.lo, q.hi, q.step, func(ref searchRef) bool {
+		if haveLast && last == ref.id && lastTs == ref.ts {
+			return true
+		}
+		more, err := q.fetch(ref.ts, ref.id, &ref.rev, f, func(ev nostr.Event) bool {
+			haveLast, last, lastTs = true, ref.id, ref.ts
+			return yield(ev)
+		})
+		if err != nil {
+			firstErr = err
+			return false
+		}
+		return more
+	})
+	if firstErr != nil {
+		return firstErr
+	}
+	if errors.Is(err, errSearchFanout) {
+		// Overlapping segments can have the same newest timestamp. Resume
+		// below the last emitted event using this snapshot and scan budget.
+		var before []byte
+		if haveLast {
+			before = bodyKey(lastTs, last[:])
+		}
+		return q.timeline(f, before, yield)
+	}
+	return err
+}
+
+func (q *query) timeline(f nostr.Filter, before []byte, yield func(nostr.Event) bool) error {
+	lo, hi := timeBounds(timePrefix(), int64(q.lo), int64(q.hi))
+	if before != nil {
+		hi = before
+	}
+	it, err := q.snap.NewIterWithContext(q.ctx, &pebble.IterOptions{LowerBound: lo, UpperBound: hi})
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+	for valid := it.Last(); valid; valid = it.Prev() {
+		if err := q.step(); err != nil {
+			return err
+		}
+		if q.counting && !hasResidual(f) && q.pattern == "" {
+			if !yield(nostr.Event{}) {
+				break
+			}
+			continue
+		}
+		v, err := it.ValueAndErr()
+		if err != nil {
+			return err
+		}
+		more, err := q.accept(v, f, yield)
+		if err != nil {
+			return err
+		}
+		if !more {
+			break
+		}
+	}
+	return it.Error()
+}
+
+// Wide disjunctions share one iterator. Their heap retains a key prefix and
+// one position per non-empty stream, without pinning SST blocks per branch.
+const maxIndexIterators = 128
+
+type indexHead struct {
+	prefix []byte
+	tail   [tailLen]byte
+	it     *pebble.Iterator
+}
+
+func (head *indexHead) capture(it *pebble.Iterator, lo uint64) bool {
+	key := it.Key()
+	if len(key) != len(head.prefix)+tailLen || !bytes.HasPrefix(key, head.prefix) {
+		return false
+	}
+	tail := key[len(head.prefix):]
+	if binary.BigEndian.Uint64(tail) < lo {
+		return false
+	}
+	copy(head.tail[:], tail)
+	return true
+}
+
+type indexStreams []indexHead
+
+func (h indexStreams) Len() int           { return len(h) }
+func (h indexStreams) Less(i, j int) bool { return bytes.Compare(h[i].tail[:], h[j].tail[:]) > 0 }
+func (h indexStreams) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *indexStreams) Push(v any)        { *h = append(*h, v.(indexHead)) }
+func (h *indexStreams) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	old[len(old)-1] = indexHead{}
+	*h = old[:len(old)-1]
+	return last
+}
+
+func (q *query) indexes(prefixes [][]byte, f nostr.Filter, yield func(nostr.Event) bool) (result error) {
+	var h indexStreams
+	var shared *pebble.Iterator
+	var seek []byte
+	if len(prefixes) > maxIndexIterators {
+		it, err := q.snap.NewIterWithContext(q.ctx, nil)
+		if err != nil {
+			return err
+		}
+		shared = it
+	}
+	defer func() {
+		if shared != nil {
+			if err := shared.Close(); result == nil {
+				result = err
+			}
+		} else {
+			for _, source := range h {
+				if err := source.it.Close(); result == nil {
+					result = err
 				}
 			}
 		}
-
-		if len(filter.Tags) > 0 {
-			extraTagKey, extraTagValues, _ = internal.ChooseNarrowestTag(filter)
+	}()
+	for _, p := range prefixes {
+		// Each initial seek, including one into an empty OR branch, costs
+		// work. A subsequent in-range result consumes one further step.
+		if err := q.step(); err != nil {
+			return err
 		}
-
-		return
+		head := indexHead{prefix: p}
+		if shared != nil {
+			seek = binary.BigEndian.AppendUint64(append(seek[:0], p...), q.hi+1)
+			if shared.SeekLT(seek) && head.capture(shared, q.lo) {
+				h = append(h, head)
+			}
+			if err := shared.Error(); err != nil {
+				return err
+			}
+			continue
+		}
+		lo, hi := bucketBounds(p, q.lo, q.hi)
+		it, err := q.snap.NewIterWithContext(q.ctx, &pebble.IterOptions{LowerBound: lo, UpperBound: hi})
+		if err != nil {
+			return err
+		}
+		head.it = it
+		if it.Last() && head.capture(it, q.lo) {
+			h = append(h, head)
+		} else if err := it.Close(); err != nil {
+			return err
+		}
 	}
-
-	if len(filter.Kinds) > 0 {
-		plans = make([]queryPlan, len(filter.Kinds))
-		for i, kind := range filter.Kinds {
-			prefix := make([]byte, 1+2)
-			prefix[0] = prefixKind[0]
-			binary.BigEndian.PutUint16(prefix[1:], uint16(kind))
-			plans[i] = queryPlan{
-				index:      i,
-				lowerBound: appendTimestampBound(prefix, invertedLower),
-				upperBound: appendUpperBound(prefix, invertedUpper),
+	heap.Init(&h)
+	var prev [tailLen]byte
+	havePrev := false
+	keysOnly := q.counting && !hasResidual(f) && q.pattern == ""
+	for len(h) > 0 {
+		if err := q.ctx.Err(); err != nil {
+			return err
+		}
+		head := &h[0]
+		if !havePrev || head.tail != prev {
+			prev, havePrev = head.tail, true
+			if keysOnly {
+				if !yield(nostr.Event{}) {
+					return nil
+				}
+			} else {
+				ts, id := binary.BigEndian.Uint64(head.tail[:]), nostr.ID(head.tail[8:])
+				more, err := q.fetch(ts, id, nil, f, yield)
+				if err != nil {
+					return err
+				}
+				if !more {
+					return nil
+				}
 			}
 		}
-
-		if len(filter.Tags) > 0 {
-			extraTagKey, extraTagValues, _ = internal.ChooseNarrowestTag(filter)
+		it := head.it
+		var valid bool
+		if shared != nil {
+			it = shared
+			seek = append(append(seek[:0], head.prefix...), head.tail[:]...)
+			valid = it.SeekLT(seek)
+		} else {
+			valid = it.Prev()
 		}
-
-		return
+		if valid && head.capture(it, q.lo) {
+			if err := q.step(); err != nil {
+				return err
+			}
+			if len(h) > 1 {
+				heap.Fix(&h, 0)
+			}
+			continue
+		}
+		if err := it.Error(); err != nil {
+			return err
+		}
+		heap.Pop(&h)
+		if shared == nil {
+			if err := it.Close(); err != nil {
+				return err
+			}
+		}
 	}
-
-	plans = make([]queryPlan, 1)
-	prefix := make([]byte, 1)
-	prefix[0] = prefixCreatedAt[0]
-	plans[0] = queryPlan{
-		index:      0,
-		lowerBound: appendTimestampBound(prefix, invertedLower),
-		upperBound: appendUpperBound(prefix, invertedUpper),
-	}
-
-	return
+	return nil
 }
 
-func appendTimestampBound(prefix []byte, invertedTs uint64) []byte {
-	result := make([]byte, len(prefix)+8)
-	copy(result, prefix)
-	binary.BigEndian.PutUint64(result[len(prefix):], invertedTs)
-	return result
-}
-
-func appendUpperBound(prefix []byte, invertedTs uint64) []byte {
-	if invertedTs == maxTimestamp {
-		return incrementPrefix(prefix)
+func (q *query) ids(yield func(nostr.Event) bool) error {
+	f := q.f
+	f.IDs = nil
+	keysOnly := q.counting && !hasResidual(f) && q.pattern == ""
+	var matches []searchRef
+	for _, id := range q.f.IDs {
+		if err := q.step(); err != nil {
+			return err
+		}
+		value, c, err := q.snap.Get(locatorKey(id[:]))
+		if errors.Is(err, pebble.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(value) != 16 {
+			c.Close()
+			return fmt.Errorf("pebbledb: invalid locator for %s", id.Hex())
+		}
+		ts := binary.BigEndian.Uint64(value)
+		if err := c.Close(); err != nil {
+			return err
+		}
+		if ts < q.lo || ts > q.hi {
+			continue
+		}
+		if keysOnly {
+			if !yield(nostr.Event{}) {
+				return nil
+			}
+		} else {
+			matches = append(matches, searchRef{ts: ts, id: id})
+		}
 	}
-	result := make([]byte, len(prefix)+8)
-	copy(result, prefix)
-	binary.BigEndian.PutUint64(result[len(prefix):], invertedTs+1)
-	return result
-}
-
-// removeIter removes an iterator from the slice efficiently.
-func removeIter(iters []*iterState, idx int) []*iterState {
-	if iters[idx].iter != nil {
-		iters[idx].iter.Close()
-		iters[idx].iter = nil
+	slices.SortFunc(matches, func(a, b searchRef) int {
+		if order := cmp.Compare(b.ts, a.ts); order != 0 {
+			return order
+		}
+		return bytes.Compare(b.id[:], a.id[:])
+	})
+	for _, ref := range matches {
+		if err := q.ctx.Err(); err != nil {
+			return err
+		}
+		more, err := q.fetch(ref.ts, ref.id, nil, f, yield)
+		if err != nil {
+			return err
+		}
+		if !more {
+			break
+		}
 	}
-	// Swap with last element and truncate
-	iters[idx] = iters[len(iters)-1]
-	return iters[:len(iters)-1]
+	return nil
 }
