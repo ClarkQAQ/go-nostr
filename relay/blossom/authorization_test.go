@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"testing"
 
 	"fiatjaf.com/nostr"
@@ -22,6 +21,7 @@ var authEncodings = []struct {
 }{
 	{"base64url without padding", base64.RawURLEncoding},
 	{"base64url with padding", base64.URLEncoding},
+	{"base64 standard without padding", base64.RawStdEncoding},
 	{"base64 standard with padding", base64.StdEncoding},
 }
 
@@ -73,7 +73,7 @@ func TestDecodeAuthorizationToken(t *testing.T) {
 	// these sizes cover every remainder modulo 3, so each encoding has to handle
 	// a different amount of padding
 	for _, size := range []int{508, 509, 510} {
-		payload := []byte(strings.Repeat("a", size))
+		payload := bytes.Repeat([]byte{0xff}, size)
 
 		for _, encoding := range authEncodings {
 			t.Run(fmt.Sprintf("%s with %d bytes", encoding.name, size), func(t *testing.T) {

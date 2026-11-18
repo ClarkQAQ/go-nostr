@@ -27,10 +27,14 @@ func parseHashPath(path string) (string, string, bool) {
 	if !isValid32ByteHex(hash) {
 		return hash, "", false
 	}
+	return hash, mimeTypeByExtension(extension), true
+}
+
+func mimeTypeByExtension(extension string) string {
 	if strings.EqualFold(extension, ".tar.gz") {
-		return hash, "application/x-compressed-tar", true
+		return "application/x-compressed-tar"
 	}
-	return hash, mime.TypeByExtension(extension), true
+	return mime.TypeByExtension(extension)
 }
 
 func isHashPath(path string) bool {

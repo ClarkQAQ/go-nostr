@@ -28,6 +28,7 @@ var subscriptionIDCounter atomic.Int64
 var (
 	ErrDisconnected = errors.New("<disconnected>")
 	ErrPingFailed   = errors.New("<ping failed>")
+	ErrNoChallenge  = errors.New("no challenge, can't AUTH")
 )
 
 type writeRequest struct {
@@ -63,9 +64,11 @@ type Relay struct {
 	connectionContext       context.Context // will be canceled when the connection closes
 	connectionContextCancel context.CancelCauseFunc
 
-	challenge   string // NIP-42 challenge, we only keep the last
-	performAuth sync.Once
-	authed      bool
+	challenge         atomic.Pointer[string] // pending NIP-42 challenge, consumed by an AUTH attempt
+	authMutex         sync.Mutex             // serializes AUTH attempts, guards the fields below
+	autoAuthAttempted bool                   // automatic AUTH is only ever attempted once
+	autoAuthErr       error                  // result of the automatic AUTH attempt
+	authenticated     bool                   // any AUTH attempt succeeded
 
 	authHandler                   func(context.Context, *Relay, *Event) error
 	noticeHandler                 func(*Relay, string) // NIP-01 NOTICEs
@@ -378,12 +381,12 @@ func (r *Relay) handleMessage(message string) {
 			return
 		}
 
-		r.performAuth = sync.Once{} // this ensures we can try to auth again
-		r.challenge = *env.Challenge
+		challenge := strings.Clone(*env.Challenge)
+		r.challenge.Store(&challenge)
 
 		if r.authHandler != nil {
 			go func() {
-				r.Auth(r.Context(), func(ctx context.Context, evt *Event) error {
+				r.autoAuth(r.Context(), func(ctx context.Context, evt *Event) error {
 					return r.authHandler(ctx, r, evt)
 				})
 			}()
@@ -395,7 +398,7 @@ func (r *Relay) handleMessage(message string) {
 			return
 		} else {
 			// check if the event matches the desired filter, ignore otherwise
-			if !sub.match(env.Event) {
+			if !sub.matches(env.Event) {
 				InfoLogger.Printf("{%s} filter does not match: %v ~ %v\n", r.URL, sub.Filter, env.Event)
 				return
 			}
@@ -481,39 +484,63 @@ func (r *Relay) Publish(ctx context.Context, event Event) error {
 //
 // You don't have to build the AUTH event yourself, this function takes a function to which the
 // event that must be signed will be passed, so it's only necessary to sign that.
+//
+// Each challenge received from the relay can only be used once: if there is no pending challenge
+// this fails immediately.
 func (r *Relay) Auth(ctx context.Context, sign func(context.Context, *Event) error) error {
-	if r.authed {
+	r.authMutex.Lock()
+	defer r.authMutex.Unlock()
+
+	return r.auth(ctx, sign)
+}
+
+// autoAuth is used when the library authenticates on its own (upon receiving a challenge or an
+// "auth-required" message): it only performs AUTH once, subsequent calls (concurrent or not) just
+// get the result of the last attempt.
+func (r *Relay) autoAuth(ctx context.Context, sign func(context.Context, *Event) error) error {
+	r.authMutex.Lock()
+	defer r.authMutex.Unlock()
+
+	if r.authenticated {
 		return nil
 	}
-
-	if r.challenge == "" {
-		return fmt.Errorf("no challenge, can't AUTH")
+	if r.autoAuthAttempted {
+		return r.autoAuthErr
 	}
 
-	var err error
-
-	r.performAuth.Do(func() {
-		authEvent := Event{
-			CreatedAt: Now(),
-			Kind:      KindClientAuthentication,
-			Tags: Tags{
-				Tag{"relay", r.URL},
-				Tag{"challenge", r.challenge},
-			},
-			Content: "",
-		}
-		if err := sign(ctx, &authEvent); err != nil {
-			err = fmt.Errorf("error signing auth event: %w", err)
-		}
-
-		err = r.publish(ctx, authEvent.ID, &AuthEnvelope{Event: authEvent})
-	})
-
-	if err == nil {
-		r.authed = true
+	err := r.auth(ctx, sign)
+	if err != ErrNoChallenge {
+		// only count it as attempted if a challenge was actually used
+		r.autoAuthAttempted = true
+		r.autoAuthErr = err
 	}
-
 	return err
+}
+
+// auth must be called with authMutex held.
+func (r *Relay) auth(ctx context.Context, sign func(context.Context, *Event) error) error {
+	challenge := r.challenge.Swap(nil)
+	if challenge == nil || *challenge == "" {
+		return ErrNoChallenge
+	}
+
+	authEvent := Event{
+		CreatedAt: Now(),
+		Kind:      KindClientAuthentication,
+		Tags: Tags{
+			Tag{"relay", r.URL},
+			Tag{"challenge", *challenge},
+		},
+		Content: "",
+	}
+	if err := sign(ctx, &authEvent); err != nil {
+		return fmt.Errorf("error signing auth event: %w", err)
+	}
+	if err := r.publish(ctx, authEvent.ID, &AuthEnvelope{Event: authEvent}); err != nil {
+		return err
+	}
+	r.authenticated = true
+	return nil
 }
 
 // publish can be used both for EVENT and for AUTH
@@ -631,7 +658,6 @@ func (r *Relay) PrepareSubscription(ctx context.Context, filter Filter, opts Sub
 		EndOfStoredEvents: make(chan EndOfStoredEvent, 1),
 		ClosedReason:      make(chan string, 1),
 		Filter:            filter,
-		match:             filter.Matches,
 		eoseTimedOut:      make(chan struct{}),
 	}
 
@@ -783,7 +809,7 @@ func (r *Relay) countInternal(ctx context.Context, filter Filter, opts Subscript
 			case reason := <-sub.ClosedReason:
 				sub.cancel(errors.New("countInternal() ended"))
 				if strings.HasPrefix(reason, "auth-required:") && r.authHandler != nil && !hasAuthed {
-					authErr := r.Auth(ctx, func(authCtx context.Context, evt *Event) error {
+					authErr := r.autoAuth(ctx, func(authCtx context.Context, evt *Event) error {
 						return r.authHandler(authCtx, r, evt)
 					})
 					if authErr == nil {

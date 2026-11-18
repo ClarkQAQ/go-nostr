@@ -41,6 +41,8 @@ type RelayManagementAPI struct {
 	Stats                       func(ctx context.Context) (nip86.Response, error)
 	GrantAdmin                  func(ctx context.Context, pubkey nostr.PubKey, methods []string) error
 	RevokeAdmin                 func(ctx context.Context, pubkey nostr.PubKey, methods []string) error
+	AssignMethod                func(ctx context.Context, pubkey nostr.PubKey, method string) error
+	UnassignMethod              func(ctx context.Context, pubkey nostr.PubKey, method string) error
 	Generic                     func(ctx context.Context, request nip86.Request) (nip86.Response, error)
 }
 
@@ -140,7 +142,8 @@ func (rl *Relay) HandleNIP86(w http.ResponseWriter, r *http.Request) {
 			// danger: this assumes the struct fields are appropriately named
 			methodName := strings.ToLower(field.Name)
 
-			if methodName == "rejectapicall" {
+			// these fields are not NIP-86 methods
+			if methodName == "onapicall" || methodName == "generic" {
 				continue
 			}
 
@@ -149,6 +152,12 @@ func (rl *Relay) HandleNIP86(w http.ResponseWriter, r *http.Request) {
 				methods = append(methods, methodName)
 			}
 		}
+
+		// Allow customizing supported methods by authenticated pubkey
+		if rl.OverwriteSupportedMethods != nil {
+			methods = rl.OverwriteSupportedMethods(ctx, methods)
+		}
+
 		resp.Result = methods
 	} else {
 		switch thing := mp.(type) {
@@ -211,7 +220,7 @@ func (rl *Relay) HandleNIP86(w http.ResponseWriter, r *http.Request) {
 		case nip86.ListBannedEvents:
 			if rl.ManagementAPI.ListBannedEvents == nil {
 				resp.Error = fmt.Sprintf("method %s not supported", thing.MethodName())
-			} else if result, err := rl.ManagementAPI.ListEventsNeedingModeration(ctx); err != nil {
+			} else if result, err := rl.ManagementAPI.ListBannedEvents(ctx); err != nil {
 				resp.Error = err.Error()
 			} else {
 				resp.Result = result
@@ -308,6 +317,22 @@ func (rl *Relay) HandleNIP86(w http.ResponseWriter, r *http.Request) {
 			if rl.ManagementAPI.RevokeAdmin == nil {
 				resp.Error = fmt.Sprintf("method %s not supported", thing.MethodName())
 			} else if err := rl.ManagementAPI.RevokeAdmin(ctx, thing.Pubkey, thing.DisallowMethods); err != nil {
+				resp.Error = err.Error()
+			} else {
+				resp.Result = true
+			}
+		case nip86.AssignMethod:
+			if rl.ManagementAPI.AssignMethod == nil {
+				resp.Error = fmt.Sprintf("method %s not supported", thing.MethodName())
+			} else if err := rl.ManagementAPI.AssignMethod(ctx, thing.PubKey, thing.Method); err != nil {
+				resp.Error = err.Error()
+			} else {
+				resp.Result = true
+			}
+		case nip86.UnassignMethod:
+			if rl.ManagementAPI.UnassignMethod == nil {
+				resp.Error = fmt.Sprintf("method %s not supported", thing.MethodName())
+			} else if err := rl.ManagementAPI.UnassignMethod(ctx, thing.PubKey, thing.Method); err != nil {
 				resp.Error = err.Error()
 			} else {
 				resp.Result = true

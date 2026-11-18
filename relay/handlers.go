@@ -19,7 +19,6 @@ import (
 	"fiatjaf.com/nostr/nip70"
 	"fiatjaf.com/nostr/nip77"
 	"fiatjaf.com/nostr/nip77/negentropy"
-	"github.com/bep/debounce"
 	"github.com/fasthttp/websocket"
 	"github.com/puzpuzpuz/xsync/v3"
 )
@@ -69,12 +68,18 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 	challenge := make([]byte, 8)
 	_, _ = rand.Read(challenge)
 
+	rl.initNegentropyLimits()
+	maxNegentropySessions := rl.MaxNegentropySessions
+	if maxNegentropySessions <= 0 {
+		maxNegentropySessions = 2
+	}
 	ws := &WebSocket{
 		conn:               conn,
 		Request:            r,
 		Challenge:          rl.ChallengePrefix + nostr.HexEncodeToString(challenge),
 		AuthedPublicKeys:   make([]nostr.PubKey, 0),
 		negentropySessions: xsync.NewMapOf[string, *NegentropySession](),
+		negentropySem:      make(chan struct{}, maxNegentropySessions),
 	}
 	ws.Context, ws.cancel = context.WithCancel(ctx)
 
@@ -101,6 +106,11 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		ws.cancel()
 		ws.conn.Close()
+
+		ws.negentropySessions.Range(func(id string, _ *NegentropySession) bool {
+			ws.dropNegentropySession(id)
+			return true
+		})
 
 		rl.removeClientAndListeners(ws)
 	})
@@ -277,12 +287,12 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 
 					// a context just for the "stored events" request handler
 					reqCtx, cancelReqCtx := context.WithCancelCause(ctx)
-					_ = cancelReqCtx
 
 					// expose subscription id in the context
 					reqCtx = context.WithValue(reqCtx, subscriptionIdKey, env.SubscriptionID)
 
 					// handle each filter separately -- dispatching events as they're loaded from databases
+					addedListener := false
 					for _, filter := range env.Filters {
 						err := rl.handleRequest(reqCtx, env.SubscriptionID, &eose, ws, filter)
 						if err != nil {
@@ -299,6 +309,7 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 							// is this a bug? maybe, but I don't think anyone is listening for an ID
 							// that hasn't been published yet anywhere -- if yes we can change later
 							rl.addListener(ws, env.SubscriptionID, filter, cancelReqCtx)
+							addedListener = true
 						}
 					}
 
@@ -306,6 +317,10 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 						// when all events have been loaded from databases and dispatched we can fire the EOSE message
 						eose.Wait()
 						_ = ws.WriteJSON(nostr.EOSEEnvelope{SubscriptionID: env.SubscriptionID})
+
+						if !addedListener {
+							cancelReqCtx(errors.New("query finished"))
+						}
 					}()
 				case *nostr.CloseEnvelope:
 					id := string(*env)
@@ -339,8 +354,38 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 						// ignore
 						return
 					}
+
+					// a new OPEN for an existing subscription id replaces the old session
+					ws.dropNegentropySession(env.SubscriptionID)
+
+					// reserve slots before doing the expensive database query. without this,
+					// a burst of OPEN messages creates one full-database vector per message.
+					// slots are taken at three tiers: per-connection, per-IP and global.
+					ip := GetIPFromRequest(ws.Request)
+					if !tryAcquireChan(ws.negentropySem) {
+						_ = ws.WriteJSON(nip77.ErrorEnvelope{SubscriptionID: env.SubscriptionID, Reason: "too many negentropy sessions on this connection"})
+						return
+					}
+					if !rl.negentropyIPSem.acquire(ip) {
+						releaseChan(ws.negentropySem)
+						_ = ws.WriteJSON(nip77.ErrorEnvelope{SubscriptionID: env.SubscriptionID, Reason: "too many negentropy sessions from this ip"})
+						return
+					}
+					if !tryAcquireChan(rl.negentropyGlobalSem) {
+						releaseChan(ws.negentropySem)
+						rl.negentropyIPSem.release(ip)
+						_ = ws.WriteJSON(nip77.ErrorEnvelope{SubscriptionID: env.SubscriptionID, Reason: "relay negentropy capacity reached, try again later"})
+						return
+					}
+					release := func() {
+						releaseChan(ws.negentropySem)
+						rl.negentropyIPSem.release(ip)
+						releaseChan(rl.negentropyGlobalSem)
+					}
+
 					vec, err := rl.startNegentropySession(ctx, env.Filter)
 					if err != nil {
+						release()
 						// fail everything if any filter is rejected
 						reason := err.Error()
 						if strings.HasPrefix(reason, "auth-required:") {
@@ -354,26 +399,33 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 					neg := negentropy.New(vec, 1024*1024, false, false)
 					out, err := neg.Reconcile(env.Message)
 					if err != nil {
+						release()
 						_ = ws.WriteJSON(nip77.ErrorEnvelope{SubscriptionID: env.SubscriptionID, Reason: err.Error()})
 						return
 					}
-					_ = ws.WriteJSON(nip77.MessageEnvelope{SubscriptionID: env.SubscriptionID, Message: out})
 
 					// if the message is not empty that means we'll probably have more reconciliation sessions, so store this
 					if out != "" {
-						deb := debounce.New(time.Minute * 2)
 						negSession := &NegentropySession{
-							neg: neg,
-							postponeClose: func() {
-								deb(func() {
-									ws.negentropySessions.Delete(env.SubscriptionID)
-								})
-							},
+							neg:     neg,
+							release: release,
+						}
+						negSession.onTimeout = func() {
+							ws.finishNegentropySession(env.SubscriptionID, negSession)
+						}
+
+						if old, loaded := ws.negentropySessions.LoadAndStore(env.SubscriptionID, negSession); loaded {
+							old.releaseSlot()
+						}
+						if ws.Context.Err() != nil {
+							ws.finishNegentropySession(env.SubscriptionID, negSession)
+							return
 						}
 						negSession.postponeClose()
-
-						ws.negentropySessions.Store(env.SubscriptionID, negSession)
+					} else {
+						release()
 					}
+					_ = ws.WriteJSON(nip77.MessageEnvelope{SubscriptionID: env.SubscriptionID, Message: out})
 				case *nip77.MessageEnvelope:
 					negSession, ok := ws.negentropySessions.Load(env.SubscriptionID)
 					if !ok {
@@ -382,10 +434,10 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 					// reconcile to get the next message and return it
-					out, err := negSession.neg.Reconcile(env.Message)
+					out, err := negSession.reconcile(env.Message)
 					if err != nil {
+						ws.finishNegentropySession(env.SubscriptionID, negSession)
 						_ = ws.WriteJSON(nip77.ErrorEnvelope{SubscriptionID: env.SubscriptionID, Reason: err.Error()})
-						ws.negentropySessions.Delete(env.SubscriptionID)
 						return
 					}
 					_ = ws.WriteJSON(nip77.MessageEnvelope{SubscriptionID: env.SubscriptionID, Message: out})
@@ -396,10 +448,10 @@ func (rl *Relay) HandleWebsocket(w http.ResponseWriter, r *http.Request) {
 					} else {
 						// otherwise we can just close it
 						_ = ws.WriteJSON(nip77.CloseEnvelope{SubscriptionID: env.SubscriptionID})
-						ws.negentropySessions.Delete(env.SubscriptionID)
+						ws.finishNegentropySession(env.SubscriptionID, negSession)
 					}
 				case *nip77.CloseEnvelope:
-					ws.negentropySessions.Delete(env.SubscriptionID)
+					ws.dropNegentropySession(env.SubscriptionID)
 				}
 			}(message)
 		}

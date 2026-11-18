@@ -19,11 +19,14 @@ func (c *Client) httpCall(
 	path string,
 	contentType string,
 	addAuthorization func() string,
+	headers map[string]string,
 	body io.Reader,
 	contentSize int64,
 	result any,
 ) error {
-	_ = ctx
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
@@ -42,6 +45,10 @@ func (c *Client) httpCall(
 		if auth != "" {
 			req.Header.Add("Authorization", auth)
 		}
+	}
+
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 
 	if body != nil {
@@ -81,12 +88,24 @@ func (c *Client) authorizationHeader(
 	ctx context.Context,
 	modify func(*nostr.Event),
 ) string {
+	header, _ := signAuthorization(ctx, c.signer, modify)
+	return header
+}
+
+// signAuthorization signs a kind:24242 event and returns it as an authorization header,
+// along with its expiration. since it has no "server" tags it is valid on any server.
+func signAuthorization(
+	ctx context.Context,
+	signer nostr.Signer,
+	modify func(*nostr.Event),
+) (string, nostr.Timestamp) {
+	expiration := nostr.Now() + 60
 	evt := nostr.Event{
 		CreatedAt: nostr.Now(),
 		Kind:      24242,
 		Content:   "blossom stuff",
 		Tags: nostr.Tags{
-			nostr.Tag{"expiration", strconv.FormatInt(int64(nostr.Now())+60, 10)},
+			nostr.Tag{"expiration", strconv.FormatInt(int64(expiration), 10)},
 		},
 	}
 
@@ -94,10 +113,10 @@ func (c *Client) authorizationHeader(
 		modify(&evt)
 	}
 
-	if err := c.signer.SignEvent(ctx, &evt); err != nil {
-		return ""
+	if err := signer.SignEvent(ctx, &evt); err != nil {
+		return "", 0
 	}
 
 	jevt, _ := json.Marshal(evt)
-	return "Nostr " + base64.RawURLEncoding.EncodeToString(jevt)
+	return "Nostr " + base64.RawURLEncoding.EncodeToString(jevt), expiration
 }

@@ -48,10 +48,10 @@ func readAuthorization(r *http.Request) (*nostr.Event, error) {
 }
 
 // decodeAuthorizationToken decodes the base64 payload of an authorization header.
-// BUD-11 mandates base64url without padding, but the padded variants are accepted
-// as well so tokens produced by older clients keep working.
+// BUD-11 mandates base64url without padding. Older clients also use padded
+// base64url or standard base64 with or without padding.
 func decodeAuthorizationToken(token string) ([]byte, error) {
-	for _, encoding := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.StdEncoding} {
+	for _, encoding := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
 		if eventj, err := encoding.DecodeString(token); err == nil {
 			return eventj, nil
 		}

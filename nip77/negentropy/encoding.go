@@ -2,7 +2,10 @@ package negentropy
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 
 	"fiatjaf.com/nostr"
 )
@@ -42,9 +45,12 @@ func (br *BoundReader) ReadBound(reader *bytes.Reader) (Bound, error) {
 	if err != nil {
 		return Bound{}, fmt.Errorf("failed to decode bound length: %w", err)
 	}
+	if length > 32 {
+		return Bound{}, fmt.Errorf("bound id prefix too long: %d", length)
+	}
 
 	pfb := make([]byte, length)
-	if _, err := reader.Read(pfb); err != nil {
+	if _, err := io.ReadFull(reader, pfb); err != nil {
 		return Bound{}, fmt.Errorf("failed to read bound id: %w", err)
 	}
 
@@ -93,6 +99,8 @@ func getMinimalBound(prev, curr Item) Bound {
 	return Bound{curr.Timestamp, curr.ID[:(sharedPrefixBytes + 1)]}
 }
 
+var errVarIntOverflow = errors.New("varint overflow")
+
 func ReadVarInt(reader *bytes.Reader) (int, error) {
 	var res int = 0
 
@@ -100,6 +108,11 @@ func ReadVarInt(reader *bytes.Reader) (int, error) {
 		b, err := reader.ReadByte()
 		if err != nil {
 			return 0, err
+		}
+
+		// 63 bits max, so the result can never become negative
+		if res > (math.MaxInt >> 7) {
+			return 0, errVarIntOverflow
 		}
 
 		res = (res << 7) | (int(b) & 127)

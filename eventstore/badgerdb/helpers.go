@@ -249,7 +249,7 @@ func (b *BadgerBackend) getIndexKeysForEvent(evt nostr.Event) iter.Seq[key] {
 
 		// ~ by tagvalue+date
 		for i, tag := range evt.Tags {
-			if len(tag) < 2 || len(tag[0]) != 1 || len(tag[1]) == 0 || len(tag[1]) > 100 {
+			if len(tag) < 2 || len(tag[0]) != 1 || len(tag[1]) == 0 || len(tag[1]) > 120 {
 				// not indexable
 				continue
 			}

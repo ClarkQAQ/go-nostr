@@ -221,51 +221,20 @@ func TestBlossomBasicOperations(t *testing.T) {
 		}
 	})
 
-	// 7. Mirror from server1 to server2
-	t.Run("MirrorBetweenServers", func(t *testing.T) {
-		// get a blob from server1 (should still be there from pubkey2)
+	// 7. Verify that the mirror refuses a loopback source.
+	t.Run("MirrorRejectsLoopbackSource", func(t *testing.T) {
 		blobs1, err := client2.List(ctx)
 		if err != nil {
 			t.Fatalf("Failed to list blobs from server1: %v", err)
 		}
 
 		if len(blobs1) == 0 {
-			t.Skip("No blobs to mirror")
+			t.Fatal("No blobs to mirror")
 		}
 
 		sourceURL := server1.URL + "/" + blobs1[0].SHA256
-
-		// mirror to server2
-		bd, err := client2Server.MirrorBlob(ctx, sourceURL)
-		if err != nil {
-			t.Fatalf("Failed to mirror blob: %v", err)
-		}
-
-		// verify mirrored blob appears in server2 list
-		blobs2, err := client2Server.List(ctx)
-		if err != nil {
-			t.Fatalf("Failed to list blobs from server2 after mirror: %v", err)
-		}
-
-		// should now have 2 blobs (original + mirrored)
-		if len(blobs2) < 2 {
-			t.Errorf("Expected at least 2 blobs on server2 after mirror, got %d", len(blobs2))
-		}
-
-		// verify the mirrored blob can be downloaded
-		downloaded, err := client2Server.Download(ctx, bd.SHA256)
-		if err != nil {
-			t.Fatalf("Failed to download mirrored blob: %v", err)
-		}
-
-		// should match the original content
-		originalDownloaded, err := client2.Download(ctx, blobs1[0].SHA256)
-		if err != nil {
-			t.Fatalf("Failed to download original blob for comparison: %v", err)
-		}
-
-		if !bytes.Equal(downloaded, originalDownloaded) {
-			t.Errorf("Mirrored blob content mismatch")
+		if _, err := client2Server.MirrorBlob(ctx, sourceURL); err == nil || !strings.Contains(err.Error(), "refusing to dial local/internal address") {
+			t.Fatalf("MirrorBlob() error = %v, expected loopback rejection", err)
 		}
 	})
 
@@ -287,9 +256,8 @@ func TestBlossomBasicOperations(t *testing.T) {
 			t.Errorf("Expected server1 to have blobs, got 0")
 		}
 
-		// server2 should have at least the original blob + mirrored blob
-		if len(blobs2) < 2 {
-			t.Errorf("Expected server2 to have at least 2 blobs, got %d", len(blobs2))
+		if len(blobs2) != 1 {
+			t.Errorf("Expected only the original blob on server2, got %d", len(blobs2))
 		}
 
 		t.Logf("Final state - Server1: %d blobs, Server2: %d blobs", len(blobs1), len(blobs2))

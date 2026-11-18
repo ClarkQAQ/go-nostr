@@ -19,7 +19,10 @@ type StaticKeySigner struct {
 	secretKey nostr.SecretKey
 	sessions  map[nostr.PubKey]*Session
 
-	sync.Mutex
+	// mu guards sessions and sessionLocks, nothing else
+	mu sync.Mutex
+
+	sessionLocks activeSessionLocks[nostr.PubKey]
 
 	AuthorizeRequest func(harmless bool, from nostr.PubKey, secret string) bool
 
@@ -34,11 +37,16 @@ func NewStaticKeySigner(secretKey [32]byte) StaticKeySigner {
 	}
 }
 
+// getOrCreateSession returns the session for the given client, creating it if
+// there isn't one yet. The caller must hold that client's session lock.
 func (p *StaticKeySigner) getOrCreateSession(clientPubkey nostr.PubKey) (*Session, error) {
-	p.Lock()
-	defer p.Unlock()
-
+	p.mu.Lock()
+	if p.sessions == nil {
+		p.sessions = make(map[nostr.PubKey]*Session)
+	}
 	session, exists := p.sessions[clientPubkey]
+	p.mu.Unlock()
+
 	if exists {
 		return session, nil
 	}
@@ -54,6 +62,8 @@ func (p *StaticKeySigner) getOrCreateSession(clientPubkey nostr.PubKey) (*Sessio
 	}
 
 	// add to pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.sessions[clientPubkey] = session
 
 	return session, nil
@@ -106,6 +116,9 @@ func (p *StaticKeySigner) HandleRequest(_ context.Context, event nostr.Event) (
 		return req, resp, eventResponse,
 			fmt.Errorf("event kind is %d, but we expected %d", event.Kind, nostr.KindNostrConnect)
 	}
+
+	unlock := p.sessionLocks.lock(&p.mu, event.PubKey)
+	defer unlock()
 
 	session, err := p.getOrCreateSession(event.PubKey)
 	if err != nil {

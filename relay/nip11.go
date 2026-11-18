@@ -3,6 +3,7 @@ package relay
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"fiatjaf.com/nostr"
@@ -23,18 +24,34 @@ func (rl *Relay) HandleNIP11(w http.ResponseWriter, r *http.Request) {
 		info.AddSupportedNIP(77)
 	}
 
-	// resolve relative icon and banner URLs against base URL
-	baseURL := nostr.HTTPURL(r, nostr.DefaultIPChecker).String()
-	if info.Icon != "" && !strings.HasPrefix(info.Icon, "http://") && !strings.HasPrefix(info.Icon, "https://") {
-		info.Icon = strings.TrimSuffix(baseURL, "/") + "/" + strings.TrimPrefix(info.Icon, "/")
-	}
-	if info.Banner != "" && !strings.HasPrefix(info.Banner, "http://") && !strings.HasPrefix(info.Banner, "https://") {
-		info.Banner = strings.TrimSuffix(baseURL, "/") + "/" + strings.TrimPrefix(info.Banner, "/")
-	}
+	baseURL := nostr.HTTPURL(r, nostr.DefaultIPChecker)
+	info.Icon = resolveRelativeURL(info.Icon, baseURL)
+	info.Banner = resolveRelativeURL(info.Banner, baseURL)
 
 	if nil != rl.OverwriteRelayInformation {
 		info = rl.OverwriteRelayInformation(r.Context(), r, info)
 	}
 
 	json.NewEncoder(w).Encode(info)
+}
+
+func resolveRelativeURL(ref string, baseURL *url.URL) string {
+	if ref == "" {
+		return ref
+	}
+	u, err := url.Parse(ref)
+	if err != nil || u.IsAbs() {
+		return ref
+	}
+	if u.Host == "" && u.Path != "" {
+		// Asset paths are relative to the relay's mount point, including paths written with a leading slash.
+		if strings.HasPrefix(u.EscapedPath(), "/") {
+			u.Path = strings.TrimPrefix(u.Path, "/")
+			u.RawPath = strings.TrimPrefix(u.RawPath, "/")
+		}
+		mount := *baseURL
+		mount.Path = strings.TrimSuffix(mount.Path, "/") + "/"
+		return mount.ResolveReference(u).String()
+	}
+	return baseURL.ResolveReference(u).String()
 }

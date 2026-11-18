@@ -55,6 +55,55 @@ func (sys *System) FetchGitRepositoryList(ctx context.Context, pubkey nostr.PubK
 	return ml
 }
 
+func (sys *System) FetchFavoriteFollowSetsList(ctx context.Context, pubkey nostr.PubKey) GenericList[string, EventRef] {
+	sys.favoriteFollowSetsListCacheOnce.Do(func() {
+		if sys.FavoriteFollowSetsListCache == nil {
+			sys.FavoriteFollowSetsListCache = cache_memory.New[GenericList[string, EventRef]](1000)
+		}
+	})
+
+	list, _ := fetchGenericList(sys, ctx, pubkey, 10021, kind_10021, parseFollowSetRef, sys.FavoriteFollowSetsListCache)
+	return list
+}
+
+func parseFollowSetRef(tag nostr.Tag) (EventRef, bool) {
+	if len(tag) < 2 || tag[0] != "a" {
+		return EventRef{}, false
+	}
+
+	pointer, err := nostr.EntityPointerFromTag(tag)
+	if err != nil || pointer.Kind != 30000 {
+		return EventRef{}, false
+	}
+
+	return EventRef{Pointer: pointer}, true
+}
+
+func (sys *System) FetchFavoriteScrollsList(ctx context.Context, pubkey nostr.PubKey) GenericList[string, EventRef] {
+	sys.favoriteScrollsListCacheOnce.Do(func() {
+		if sys.FavoriteScrollsListCache == nil {
+			sys.FavoriteScrollsListCache = cache_memory.New[GenericList[string, EventRef]](1000)
+		}
+	})
+
+	list, _ := fetchGenericList(sys, ctx, pubkey, 10027, kind_10027, parseFavoriteScrollRef, sys.FavoriteScrollsListCache)
+	return list
+}
+
+func parseFavoriteScrollRef(tag nostr.Tag) (EventRef, bool) {
+	if len(tag) < 2 || tag[0] != "e" {
+		return EventRef{}, false
+	}
+
+	pointer, err := nostr.EventPointerFromTag(tag)
+	if err != nil {
+		return EventRef{}, false
+	}
+	pointer.Kind = nostr.KindScroll
+
+	return EventRef{Pointer: pointer}, true
+}
+
 func parseEventRef(tag nostr.Tag) (evr EventRef, ok bool) {
 	if len(tag) < 2 {
 		return evr, false

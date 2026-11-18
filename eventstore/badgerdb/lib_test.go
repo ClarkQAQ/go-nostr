@@ -112,6 +112,25 @@ func TestCombinedQueries(t *testing.T) {
 	}
 }
 
+func TestAddressTagWithUUID(t *testing.T) {
+	b := newTestBackend(t)
+	defer b.Close()
+
+	ctx := t.Context()
+	key := nostr.Generate()
+	ref := "30023:" + key.Public().Hex() + ":550e8400-e29b-41d4-a716-446655440000"
+	evt := makeEvent(1, key, 1000, nostr.Tags{{"a", ref}}, "")
+	if err := b.SaveEvent(ctx, evt); err != nil {
+		t.Fatal(err)
+	}
+
+	filter := nostr.Filter{Tags: nostr.TagMap{"a": {ref}}}
+	count, err := b.CountEvents(ctx, filter)
+	if err != nil || count != 1 {
+		t.Fatalf("CountEvents got (%d, %v), want (1, nil)", count, err)
+	}
+}
+
 func TestTimeRangeQueries(t *testing.T) {
 	b := newTestBackend(t)
 	defer b.Close()

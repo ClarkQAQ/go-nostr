@@ -2,6 +2,8 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore/pebbledb"
 	"fiatjaf.com/nostr/eventstore/slicestore"
+	"fiatjaf.com/nostr/nip11"
 	"github.com/stretchr/testify/require"
 )
 
@@ -366,4 +369,84 @@ func TestBasicRelayFunctionality(t *testing.T) {
 			require.FailNow(t, "event should still exist")
 		}
 	})
+}
+
+func TestIDsOnlyRequestContextIsReleased(t *testing.T) {
+	relay := NewRelay()
+	defer relay.cancel(nil)
+	store := &slicestore.SliceStore{}
+	require.NoError(t, store.Init(t.Context()))
+	relay.UseEventstore(store, 400)
+
+	// capture the context each request is handled with
+	reqCtxs := make(chan context.Context, 2)
+	relay.OnRequest = func(ctx context.Context, filter nostr.Filter) (bool, string) {
+		reqCtxs <- ctx
+		return false, ""
+	}
+
+	server := httptest.NewServer(relay)
+	defer server.Close()
+
+	client, err := nostr.RelayConnect(t.Context(), "ws"+server.URL[4:], nostr.RelayOptions{})
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	waitEOSE := func(sub *nostr.Subscription) context.Context {
+		t.Helper()
+		select {
+		case <-sub.EndOfStoredEvents:
+		case <-ctx.Done():
+			require.FailNow(t, "timed out waiting for EOSE")
+		}
+		select {
+		case requestContext := <-reqCtxs:
+			return requestContext
+		case <-ctx.Done():
+			require.FailNow(t, "timed out waiting for request context")
+			return nil
+		}
+	}
+
+	// an ids-only query doesn't add a listener, so its context must be canceled after EOSE
+	// instead of lingering attached to the connection context
+	sub, err := client.Subscribe(ctx, nostr.Filter{IDs: []nostr.ID{{1}}}, nostr.SubscriptionOptions{})
+	require.NoError(t, err)
+	idsCtx := waitEOSE(sub)
+	select {
+	case <-idsCtx.Done():
+	case <-ctx.Done():
+		require.FailNow(t, "context of ids-only request was not canceled")
+	}
+	sub.Unsub()
+
+	// a normal query adds a listener, so its context must stay alive while the subscription is open
+	sub, err = client.Subscribe(ctx, nostr.Filter{Kinds: []nostr.Kind{1}}, nostr.SubscriptionOptions{})
+	require.NoError(t, err)
+	listenerCtx := waitEOSE(sub)
+	require.NoError(t, listenerCtx.Err(), "context of live subscription was canceled")
+	sub.Unsub()
+	select {
+	case <-listenerCtx.Done():
+		require.ErrorIs(t, context.Cause(listenerCtx), ErrSubscriptionClosedByClient)
+	case <-ctx.Done():
+		require.FailNow(t, "context of closed subscription was not canceled")
+	}
+}
+
+func TestNIP11AssetsAtRelayMountPath(t *testing.T) {
+	rl := NewRelay()
+	rl.Info.Icon = "data:image/png;base64,AAAA"
+	rl.Info.Banner = "/images/banner.png"
+	req := httptest.NewRequest(http.MethodGet, "https://relay.example/nostr?other=1", nil)
+	rec := httptest.NewRecorder()
+	rl.HandleNIP11(rec, req)
+
+	var info nip11.RelayInformationDocument
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &info))
+	require.Equal(t, rl.Info.Icon, info.Icon)
+	require.Equal(t, "https://relay.example/nostr/images/banner.png", info.Banner)
 }

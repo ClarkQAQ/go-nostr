@@ -186,14 +186,14 @@ func appendJSONString(dst []byte, s string) []byte {
 		return append(dst, '"')
 	}
 
-	base := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	sdata := unsafe.Pointer(unsafe.StringData(s))
 	start, i := 0, 0
 
 	// consume 8 bytes at a time;
 	// if the whole word is clean, advance without touching dst at all;
 	// but when a word is dirty, fall back to the byte loop only for that 8-byte window
 	for i+8 <= n {
-		w := *(*uint64)(unsafe.Pointer(base + uintptr(i)))
+		w := *(*uint64)(unsafe.Add(sdata, i))
 		if hasSpecial(w) {
 			for end := i + 8; i < end; i++ {
 				if escTable[s[i]] {

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"fiatjaf.com/lib/channelmutex"
@@ -50,9 +51,32 @@ func NewRelay() *Relay {
 		MaxMessageSize: 512000,
 
 		MaxAuthenticatedClients: 8,
+
+		MaxNegentropySessions:       2,
+		MaxNegentropySessionsPerIP:  4,
+		MaxNegentropySessionsGlobal: 256,
 	}
 
 	return rl
+}
+
+// initNegentropyLimits lazily builds the shared per-IP and global negentropy
+// semaphores from the configured limits, so overriding the limits after NewRelay
+// (but before the first websocket) still takes effect.
+func (rl *Relay) initNegentropyLimits() {
+	rl.negentropyInit.Do(func() {
+		global := rl.MaxNegentropySessionsGlobal
+		if global <= 0 {
+			global = 256
+		}
+		rl.negentropyGlobalSem = make(chan struct{}, global)
+
+		perIP := rl.MaxNegentropySessionsPerIP
+		if perIP <= 0 {
+			perIP = 4
+		}
+		rl.negentropyIPSem = &ipSemaphore{limit: perIP, inuse: make(map[string]int)}
+	})
 }
 
 type Relay struct {
@@ -76,6 +100,7 @@ type Relay struct {
 	OnConnect                 func(ctx context.Context)
 	OnDisconnect              func(ctx context.Context)
 	OverwriteRelayInformation func(ctx context.Context, r *http.Request, info nip11.RelayInformationDocument) nip11.RelayInformationDocument
+	OverwriteSupportedMethods func(ctx context.Context, methods []string) []string
 	PreventBroadcast          func(ws *WebSocket, filter nostr.Filter, event nostr.Event) bool
 
 	// this can be ignored unless you know what you're doing
@@ -116,6 +141,15 @@ type Relay struct {
 	MaxSubscriptionsPerClient int           // Maximum number of subscriptions per client
 	MaxSubidLength            int           // Maximum size of a subscription id
 	MaxAuthenticatedClients   int
+
+	// NIP-77 negentropy session limits (each session holds a full event vector for the filter).
+	MaxNegentropySessions       int // max concurrent sessions per connection.
+	MaxNegentropySessionsPerIP  int // max concurrent sessions across all connections from one IP.
+	MaxNegentropySessionsGlobal int // max concurrent sessions across the whole relay.
+
+	negentropyInit      sync.Once
+	negentropyGlobalSem chan struct{}
+	negentropyIPSem     *ipSemaphore
 
 	// NIP-40 expiration manager
 	expirationManager *expirationManager
@@ -170,6 +204,23 @@ func (rl *Relay) Stats() (clients, listeners int) {
 	}
 
 	return len(rl.clients), listeners
+}
+
+// DisconnectAll closes all websocket connections currently open on this relay.
+// The usual disconnection cleanup runs for each of them.
+func (rl *Relay) DisconnectAll() {
+	rl.clientsMutex.Lock()
+	conns := make([]*WebSocket, 0, len(rl.clients))
+	for ws := range rl.clients {
+		conns = append(conns, ws)
+	}
+	rl.clientsMutex.Unlock()
+
+	for _, ws := range conns {
+		// this makes the read loop fail, which triggers the full cleanup
+		ws.cancel()
+		ws.conn.Close()
+	}
 }
 
 func (rl *Relay) Router() *http.ServeMux {

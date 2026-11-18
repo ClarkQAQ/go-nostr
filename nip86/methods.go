@@ -237,6 +237,25 @@ func DecodeRequest(req Request) (MethodParams, error) {
 			Pubkey:          pk,
 			DisallowMethods: disallowedMethods,
 		}, nil
+	case "assignmethod", "unassignmethod":
+		if len(req.Params) < 2 {
+			return nil, fmt.Errorf("invalid number of params for '%s'", req.Method)
+		}
+
+		var pk nostr.PubKey
+		if err := json.Unmarshal(req.Params[0], &pk); err != nil {
+			return nil, fmt.Errorf("invalid pubkey param for '%s'", req.Method)
+		}
+
+		var method *string
+		if err := json.Unmarshal(req.Params[1], &method); err != nil || method == nil {
+			return nil, fmt.Errorf("invalid method param for '%s'", req.Method)
+		}
+
+		if req.Method == "assignmethod" {
+			return AssignMethod{pk, *method}, nil
+		}
+		return UnassignMethod{pk, *method}, nil
 	case "stats":
 		return Stats{}, nil
 	default:
@@ -271,6 +290,8 @@ var (
 	_ MethodParams = (*ListDisallowedKinds)(nil)
 	_ MethodParams = (*GrantAdmin)(nil)
 	_ MethodParams = (*RevokeAdmin)(nil)
+	_ MethodParams = (*AssignMethod)(nil)
+	_ MethodParams = (*UnassignMethod)(nil)
 	_ MethodParams = (*Stats)(nil)
 )
 
@@ -395,6 +416,22 @@ type RevokeAdmin struct {
 }
 
 func (RevokeAdmin) MethodName() string { return "revokeadmin" }
+
+// AssignMethod grants a pubkey permission to use a single NIP-86 method.
+type AssignMethod struct {
+	PubKey nostr.PubKey
+	Method string
+}
+
+func (AssignMethod) MethodName() string { return "assignmethod" }
+
+// UnassignMethod revokes a pubkey's permission to use a single NIP-86 method.
+type UnassignMethod struct {
+	PubKey nostr.PubKey
+	Method string
+}
+
+func (UnassignMethod) MethodName() string { return "unassignmethod" }
 
 type Stats struct{}
 

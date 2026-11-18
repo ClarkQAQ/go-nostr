@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nipcd"
 	"fiatjaf.com/nostr/sdk/dataloader"
 )
 
@@ -34,12 +35,18 @@ const (
 	kind_10050 replaceableIndex = 15
 	kind_10101 replaceableIndex = 16
 	kind_10102 replaceableIndex = 17
+	kind_10012 replaceableIndex = 18
+	kind_10009 replaceableIndex = 19
+	kind_10021 replaceableIndex = 20
+	kind_10027 replaceableIndex = 21
+	kind_10063 replaceableIndex = 22
+	kind_10992 replaceableIndex = 23
 )
 
 type EventResult dataloader.Result[*nostr.Event]
 
 func (sys *System) initializeReplaceableDataloaders() {
-	sys.replaceableLoaders = make([]*dataloader.Loader[nostr.PubKey, nostr.Event], 18)
+	sys.replaceableLoaders = make([]*dataloader.Loader[nostr.PubKey, nostr.Event], kind_10992+1)
 	sys.replaceableLoaders[kind_0] = sys.createReplaceableDataloader(0)
 	sys.replaceableLoaders[kind_3] = sys.createReplaceableDataloader(3)
 	sys.replaceableLoaders[kind_10000] = sys.createReplaceableDataloader(10000)
@@ -58,6 +65,12 @@ func (sys *System) initializeReplaceableDataloaders() {
 	sys.replaceableLoaders[kind_10050] = sys.createReplaceableDataloader(10050)
 	sys.replaceableLoaders[kind_10101] = sys.createReplaceableDataloader(10101)
 	sys.replaceableLoaders[kind_10102] = sys.createReplaceableDataloader(10102)
+	sys.replaceableLoaders[kind_10012] = sys.createReplaceableDataloader(10012)
+	sys.replaceableLoaders[kind_10009] = sys.createReplaceableDataloader(nostr.KindSimpleGroupList)
+	sys.replaceableLoaders[kind_10021] = sys.createReplaceableDataloader(10021)
+	sys.replaceableLoaders[kind_10027] = sys.createReplaceableDataloader(10027)
+	sys.replaceableLoaders[kind_10063] = sys.createReplaceableDataloader(10063)
+	sys.replaceableLoaders[kind_10992] = sys.createReplaceableDataloader(nipcd.KindInstalledSlashCommandsList)
 }
 
 func (sys *System) createReplaceableDataloader(kind nostr.Kind) *dataloader.Loader[nostr.PubKey, nostr.Event] {

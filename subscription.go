@@ -47,14 +47,14 @@ type Subscription struct {
 	// if it returns true that event will not be processed further.
 	checkDuplicateReplaceable func(rk ReplaceableKey, ts Timestamp) bool
 
-	match        func(Event) bool // this will be either Filters.Match or Filters.MatchIgnoringTimestampConstraints
 	live         atomic.Bool
 	eosed        atomic.Bool
 	eoseTimedOut chan struct{}
 	cancel       context.CancelCauseFunc
 
-	// this keeps track of the events we've received before the EOSE that we must dispatch before
-	// closing the EndOfStoredEvents channel
+	// stateMu seals the stored-event group before EOSE or CLOSED can wait on it.
+	stateMu  sync.Mutex
+	closing  bool
 	storedwg sync.WaitGroup
 }
 
@@ -84,12 +84,24 @@ type SubscriptionOptions struct {
 // GetID returns the subscription ID.
 func (sub *Subscription) GetID() string { return sub.id }
 
-func (sub *Subscription) dispatchEvent(evt Event) {
-	isStored := false
-	if !sub.eosed.Load() {
-		sub.storedwg.Add(1)
-		isStored = true
+func (sub *Subscription) matches(evt Event) bool {
+	if sub.eosed.Load() {
+		return sub.Filter.MatchesIgnoringTimestampConstraints(evt)
 	}
+	return sub.Filter.Matches(evt)
+}
+
+func (sub *Subscription) dispatchEvent(evt Event) {
+	sub.stateMu.Lock()
+	if sub.closing {
+		sub.stateMu.Unlock()
+		return
+	}
+	isStored := !sub.eosed.Load()
+	if isStored {
+		sub.storedwg.Add(1)
+	}
+	sub.stateMu.Unlock()
 
 	go func() {
 		if isStored {
@@ -113,8 +125,10 @@ func (sub *Subscription) dispatchEvent(evt Event) {
 }
 
 func (sub *Subscription) dispatchEose(hint []string) {
-	if sub.eosed.CompareAndSwap(false, true) {
-		sub.match = sub.Filter.MatchesIgnoringTimestampConstraints
+	sub.stateMu.Lock()
+	shouldDispatch := !sub.closing && sub.eosed.CompareAndSwap(false, true)
+	sub.stateMu.Unlock()
+	if shouldDispatch {
 		go func() {
 			sub.storedwg.Wait()
 			sub.EndOfStoredEvents <- EndOfStoredEvent{Hint: hint}
@@ -124,9 +138,20 @@ func (sub *Subscription) dispatchEose(hint []string) {
 
 // handleClosed handles the CLOSED message from a relay.
 func (sub *Subscription) handleClosed(reason string) {
+	sub.stateMu.Lock()
+	if sub.closing {
+		sub.stateMu.Unlock()
+		return
+	}
+	sub.closing = true
+	sub.stateMu.Unlock()
+
 	go func() {
-		sub.ClosedReason <- reason
+		// A relay can close a completed ID query immediately after EOSE.
+		// Deliver pending history before notifying consumers or canceling it.
+		sub.storedwg.Wait()
 		sub.live.Store(false) // set this so we don't send an unnecessary CLOSE to the relay
+		sub.ClosedReason <- reason
 		sub.cancel(fmt.Errorf("CLOSED received: %s", reason))
 	}()
 }

@@ -25,10 +25,24 @@ type WebSocket struct {
 	// nip42
 	Challenge        string
 	AuthedPublicKeys []nostr.PubKey
-	authLock         sync.Mutex
+	authLock         sync.RWMutex
 
 	// nip77
 	negentropySessions *xsync.MapOf[string, *NegentropySession]
+	negentropySem      chan struct{}
+}
+
+func (ws *WebSocket) dropNegentropySession(id string) {
+	if old, loaded := ws.negentropySessions.LoadAndDelete(id); loaded {
+		old.releaseSlot()
+	}
+}
+
+func (ws *WebSocket) finishNegentropySession(id string, session *NegentropySession) {
+	ws.negentropySessions.Compute(id, func(current *NegentropySession, loaded bool) (*NegentropySession, bool) {
+		return current, !loaded || current == session
+	})
+	session.releaseSlot()
 }
 
 func (ws *WebSocket) WriteJSON(any any) error {

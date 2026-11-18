@@ -15,17 +15,21 @@ func (c *Client) Download(ctx context.Context, hash string) ([]byte, error) {
 	if !nostr.IsValid32ByteHex(hash) {
 		return nil, fmt.Errorf("%s is not a valid 32-byte hex string", hash)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", c.mediaserver.JoinPath(hash).String(), nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
 	authHeader := c.authorizationHeader(ctx, func(evt *nostr.Event) {
 		evt.Tags = append(evt.Tags, nostr.Tag{"t", "get"})
 		evt.Tags = append(evt.Tags, nostr.Tag{"x", hash})
 	})
-	req.Header.Add("Authorization", authHeader)
+	return c.download(ctx, hash, authHeader)
+}
+
+func (c *Client) download(ctx context.Context, hash string, authHeader string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", c.mediaserver.JoinPath(hash).String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	if authHeader != "" {
+		req.Header.Add("Authorization", authHeader)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
