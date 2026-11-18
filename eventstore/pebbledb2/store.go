@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,7 +65,63 @@ type Options struct {
 	// MaxConcurrentCompactions caps background compactions.
 	// Default 1 (leave a core for queries on a 2C2G box).
 	MaxConcurrentCompactions int
+
+	// WriterShards is the number of independent group-commit writers. Each
+	// shard owns a disjoint slice of the mutation key space, so the CPU work
+	// of a write (key building, batch assembly) runs on several cores.
+	//
+	// Sharding also splits write groups, and a group is what one fsync
+	// amortizes over, so durable throughput is bounded by
+	// group-size / fsync-latency. Where fragmenting groups costs more than
+	// the extra cores return depends entirely on how expensive one sync is,
+	// so 0 (the default) picks the count from the volume itself:
+	//
+	//	SyncModeCommit             probe the volume's fsync cost; commit to a
+	//	                           single shard when syncs are expensive
+	//	                           (>= fsyncProbeThreshold), all cores when
+	//	                           they are cheap
+	//	SyncModeInterval/None      min(32, GOMAXPROCS): nothing is synced per
+	//	                           commit, so groups can stay small
+	//
+	// Measured on a 32-core box: with 5.2ms syncs, 1 shard sustains 22.7k
+	// ev/s against 16.3k at 32 shards; on tmpfs, where a commit costs
+	// microseconds, 32 shards sustain 295k ev/s against 42k at one.
+	WriterShards int
+
+	// SyncMode selects WAL durability:
+	//
+	//	""          derive from WALSync (true -> SyncModeCommit)
+	//	"commit"    fsync every committed group (default; survives an OS crash)
+	//	"interval"  no per-commit fsync, the WAL is fsynced every
+	//	            SyncInterval, so an OS crash can lose the last window
+	//	"none"      never fsync explicitly (WALBytesPerSync only)
+	//
+	// Any explicit value wins over WALSync, which is only consulted for "".
+	SyncMode string
+
+	// SyncInterval is the background WAL fsync period for SyncModeInterval.
+	// Default 20ms.
+	SyncInterval time.Duration
+
+	// DedupFilterSize is the memory budget for the in-memory id filter that
+	// lets plain saves skip their dedup point lookup. 0 selects
+	// clamp(CacheSize/8, 4MiB, 256MiB); a negative value disables the filter
+	// (every save then performs a point lookup, as it always did).
+	DedupFilterSize int64
 }
+
+// SyncMode values for Options.SyncMode.
+const (
+	// SyncModeAuto derives durability from Options.WALSync.
+	SyncModeAuto = ""
+	// SyncModeCommit fsyncs every committed write group.
+	SyncModeCommit = "commit"
+	// SyncModeInterval commits without fsync and fsyncs the WAL every
+	// Options.SyncInterval instead.
+	SyncModeInterval = "interval"
+	// SyncModeNone never fsyncs explicitly; only WALBytesPerSync applies.
+	SyncModeNone = "none"
+)
 
 // DefaultOptions returns Options tuned for 2 cores and 2 GB RAM:
 //
@@ -71,6 +129,10 @@ type Options struct {
 //	memtables     <= 64 MiB
 //	compactions   1 concurrent
 //	everything else is query working set + Go GC headroom
+//
+// Writes stay synchronous: SyncMode resolves to SyncModeCommit (an fsync per
+// write group, so no acknowledged write is lost on an OS crash) and the
+// shard count is probed from the volume's sync cost (see WriterShards).
 func DefaultOptions(dir string) Options {
 	return Options{
 		Dir:                      dir,
@@ -83,24 +145,49 @@ func DefaultOptions(dir string) Options {
 		WriteGroupMax:            512,
 		WriteGroupInterval:       2 * time.Millisecond,
 		MaxConcurrentCompactions: 1,
+		SyncInterval:             20 * time.Millisecond,
 	}
 }
 
 // HighPerfOptions returns Options tuned for 4+ cores and 8+ GB RAM: bigger
 // caches, more concurrent queries and compactions, larger write groups.
 // Suitable for public relays under sustained high write+read load.
+//
+// The write pipeline is laid out for throughput, trading the durability
+// window that DefaultOptions keeps:
+//
+//	WriterShards     every core (min(32, GOMAXPROCS)): commits no longer
+//	                 fsync individually, so groups no longer need to be
+//	                 aggregated and parallel committers cost nothing.
+//	SyncMode         interval: commits do not fsync, the WAL is fsynced
+//	                 every SyncInterval instead. An OS crash can lose the
+//	                 last window of acknowledged writes; that is the price
+//	                 of the throughput. Measured on a 32-core box (200k
+//	                 seeded events, 64 writers): 218k ev/s against 8.8k for
+//	                 the synchronous profile on a volume whose syncs cost
+//	                 5.2ms, and 226k against 274k on tmpfs, where syncs are
+//	                 already free and the profile buys nothing.
+//	DedupFilterSize  256 MiB, holding ~268M event ids at ~2% false positives
+//	                 so plain saves skip their dedup point lookup.
+//
+// Use DefaultOptions (or SyncModeCommit) when acknowledged writes must
+// survive a crash.
 func HighPerfOptions(dir string) Options {
 	return Options{
 		Dir:                      dir,
 		CacheSize:                2 << 30,
 		MemTableSize:             128 << 20,
-		WALSync:                  true,
+		WALSync:                  false, // SyncModeInterval supersedes it
 		MaxLimit:                 5000,
 		MaxConcurrentQueries:     64,
 		MaxScanKeys:              2_000_000,
 		WriteGroupMax:            2048,
 		WriteGroupInterval:       2 * time.Millisecond,
 		MaxConcurrentCompactions: 4,
+		WriterShards:             min(32, runtime.GOMAXPROCS(0)),
+		SyncMode:                 SyncModeInterval,
+		SyncInterval:             20 * time.Millisecond,
+		DedupFilterSize:          256 << 20,
 	}
 }
 
@@ -224,18 +311,26 @@ type PebbleStore struct {
 	db   *pebble.DB
 	cch  *pebble.Cache
 
-	writeCh chan *writeReq
-	wg      sync.WaitGroup
-	closed  atomic.Bool
+	// write pipeline: one group-commit shard per disjoint slice of the
+	// mutation key space (see writer.go)
+	shards   []*writeShard
+	syncMode string
+	syncStop chan struct{}
+	idFilter *idFilter
+	// commitCost is an EWMA (microseconds) of how long one group commit
+	// takes; the shards use it to size their batching window (see groupWait).
+	commitCost atomic.Int64
+	wg         sync.WaitGroup
+	closed     atomic.Bool
 
 	qsem chan struct{} // query concurrency gate
 
-	// sendMu serializes Close against in-flight sends on writeCh. Writers
-	// hold RLock while sending; Close holds Lock before closing the channel,
-	// so no send can race a close (which would panic). Writers that passed
-	// the closed check before Close runs either already delivered their send
-	// or block until the channel is closed and the writerLoop drains the
-	// group; the reply channel stays open, so they never deadlock.
+	// sendMu serializes Close against in-flight sends on the shard channels.
+	// Writers hold RLock while sending; Close holds Lock before closing the
+	// channels, so no send can race a close (which would panic). Writers that
+	// passed the closed check before Close runs either already delivered
+	// their send or block until the channel is closed and the shard drains
+	// its group; the reply channel stays open, so they never deadlock.
 	sendMu sync.RWMutex
 
 	commitHist    hist
@@ -303,6 +398,26 @@ func Open(opts Options) (*PebbleStore, error) {
 	if opts.MaxConcurrentCompactions == 0 {
 		opts.MaxConcurrentCompactions = d.MaxConcurrentCompactions
 	}
+	switch opts.SyncMode {
+	case SyncModeCommit, SyncModeInterval, SyncModeNone:
+	case SyncModeAuto:
+		if opts.WALSync {
+			opts.SyncMode = SyncModeCommit
+		} else {
+			opts.SyncMode = SyncModeNone
+		}
+	default:
+		return nil, fmt.Errorf("relaystore: unknown SyncMode %q", opts.SyncMode)
+	}
+	if opts.WriterShards == 0 {
+		opts.WriterShards = defaultWriterShards(opts.Dir, opts.SyncMode)
+	}
+	if opts.WriterShards < 1 {
+		opts.WriterShards = 1
+	}
+	if opts.SyncInterval <= 0 {
+		opts.SyncInterval = d.SyncInterval
+	}
 
 	cch := pebble.NewCache(opts.CacheSize)
 	maxComp := opts.MaxConcurrentCompactions
@@ -338,19 +453,140 @@ func Open(opts Options) (*PebbleStore, error) {
 	}
 
 	s := &PebbleStore{
-		opts:    opts,
-		db:      db,
-		cch:     cch,
-		writeCh: make(chan *writeReq, opts.WriteGroupMax*4),
-		qsem:    make(chan struct{}, opts.MaxConcurrentQueries),
+		opts:     opts,
+		db:       db,
+		cch:      cch,
+		qsem:     make(chan struct{}, opts.MaxConcurrentQueries),
+		syncMode: opts.SyncMode,
 	}
-	s.wg.Add(1)
-	go s.writerLoop()
+	if opts.DedupFilterSize >= 0 {
+		size := opts.DedupFilterSize
+		if size == 0 {
+			size = min(max(opts.CacheSize/8, 4<<20), 256<<20)
+		}
+		f := newIDFilter(size)
+		if _, err := s.buildIDFilter(f); err != nil {
+			_ = db.Close()
+			cch.Unref()
+			return nil, fmt.Errorf("relaystore: build id filter: %w", err)
+		}
+		s.idFilter = f
+	}
+	s.shards = make([]*writeShard, opts.WriterShards)
+	for i := range s.shards {
+		s.shards[i] = newWriteShard(s, uint32(i))
+	}
+	for _, sh := range s.shards {
+		s.wg.Add(1)
+		go sh.run()
+	}
+	if opts.SyncMode == SyncModeInterval {
+		s.syncStop = make(chan struct{})
+		s.wg.Add(1)
+		go s.syncLoop()
+	}
 	return s, nil
+}
+
+// buildIDFilter seeds the dedup filter from the locator index. The filter
+// must contain every stored id: a filter that reported a stored id as absent
+// would let a duplicate save through and double count its rollup counters.
+func (s *PebbleStore) buildIDFilter(f *idFilter) (int64, error) {
+	it, err := s.db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte{pfxLocator},
+		UpperBound: []byte{pfxLocator + 1},
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer it.Close()
+	var n int64
+	for it.First(); it.Valid(); it.Next() {
+		k := it.Key()
+		if len(k) != 1+idLen {
+			continue
+		}
+		var id nostr.ID
+		copy(id[:], k[1:])
+		f.add(id)
+		n++
+	}
+	return n, it.Error()
+}
+
+// syncLoop is the SyncModeInterval durability pump: commits run without
+// fsync and the WAL is synced on this schedule instead.
+func (s *PebbleStore) syncLoop() {
+	defer s.wg.Done()
+	t := time.NewTicker(s.opts.SyncInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			_ = s.db.LogData(nil, pebble.Sync)
+		case <-s.syncStop:
+			return
+		}
+	}
 }
 
 // OpenDir opens a store at dir with the default 2C2G-tuned options.
 func OpenDir(dir string) (*PebbleStore, error) { return Open(DefaultOptions(dir)) }
+
+// fsyncProbeThreshold separates "a sync is cheap" from "a sync is
+// expensive". Reference points measured with probeSyncCost: tmpfs ~0µs, a
+// dev box's btrfs 5.2ms, a server NVMe with ext4/xfs around 0.1-0.5ms.
+const fsyncProbeThreshold = 500 * time.Microsecond
+
+// defaultWriterShards picks the shard count when Options.WriterShards is 0.
+// Only durable commits pay a sync per group, so only they need the probe: a
+// sync is amortized over one group, which makes a single large-group
+// committer win when syncs are expensive and every core win when they are
+// cheap.
+func defaultWriterShards(dir, syncMode string) int {
+	if syncMode != SyncModeCommit {
+		return min(32, runtime.GOMAXPROCS(0))
+	}
+	if cost, ok := probeSyncCost(dir); ok && cost >= fsyncProbeThreshold {
+		return 1
+	}
+	return min(32, runtime.GOMAXPROCS(0))
+}
+
+// probeSyncCost estimates the cost of one WAL sync on the volume holding
+// dir by syncing a small scratch file a few times. It reports false when the
+// probe cannot run, in which case the caller keeps the cheap-sync default.
+func probeSyncCost(dir string) (time.Duration, bool) {
+	// The store directory may not exist yet on first open; Pebble would
+	// create it anyway.
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 0, false
+	}
+	f, err := os.CreateTemp(dir, "pebbledb2-sync-probe-")
+	if err != nil {
+		return 0, false
+	}
+	name := f.Name()
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(name)
+	}()
+
+	buf := make([]byte, 4096)
+	const rounds = 3
+	var total time.Duration
+	for i := 0; i < rounds; i++ {
+		if _, err := f.Write(buf); err != nil {
+			return 0, false
+		}
+		t0 := time.Now()
+		if err := f.Sync(); err != nil {
+			return 0, false
+		}
+		total += time.Since(t0)
+	}
+	return total / rounds, true
+}
 
 // Close drains the write pipeline and closes the database.
 func (s *PebbleStore) Close() error {
@@ -358,8 +594,13 @@ func (s *PebbleStore) Close() error {
 		return nil
 	}
 	s.sendMu.Lock()
-	close(s.writeCh)
+	for _, sh := range s.shards {
+		close(sh.ch)
+	}
 	s.sendMu.Unlock()
+	if s.syncStop != nil {
+		close(s.syncStop)
+	}
 	s.wg.Wait()
 	err := s.db.Close()
 	s.cch.Unref()
@@ -383,6 +624,9 @@ func (s *PebbleStore) Stats() Stats {
 		GroupSizeHistSnapshot: s.groupSizeHist.snapshot(),
 	}
 }
+
+// Options returns the effective options, with every default resolved.
+func (s *PebbleStore) Options() Options { return s.opts }
 
 // Metrics exposes the underlying Pebble metrics (LSM shape, cache hit
 // rate, compaction debt) for monitoring.
@@ -423,9 +667,6 @@ func (s *PebbleStore) SaveEvent(ctx context.Context, ev nostr.Event) error {
 // save is the write-pipeline entry point; stored=false means the id
 // already existed (dedup by id).
 func (s *PebbleStore) save(ev *nostr.Event) (bool, error) {
-	if s.closed.Load() {
-		return false, ErrClosed
-	}
 	if ev.CreatedAt < 0 {
 		return false, ErrInvalidTimestamp
 	}
@@ -434,369 +675,31 @@ func (s *PebbleStore) save(ev *nostr.Event) (bool, error) {
 		return false, err
 	}
 	req := &writeReq{ev: ev, raw: bin, bloom: contentBloom(ev.Content), res: make(chan writeRes, 1)}
-	s.sendMu.RLock()
-	defer s.sendMu.RUnlock()
-	if s.closed.Load() {
-		return false, ErrClosed
-	}
-	select {
-	case s.writeCh <- req:
-	default:
-		// backpressure: block instead of dropping
-		s.writeCh <- req
-	}
-	r := <-req.res
+	r := s.submit(req)
 	return r.stored, r.err
 }
 
-// writerLoop is the single writer goroutine: it coalesces pending mutations
-// (saves AND deletes) into one Pebble batch per group, so N events cost ~1
-// WAL fsync. Routing deletes through the same pipeline keeps the rollup
-// counters race-free.
-func (s *PebbleStore) writerLoop() {
-	defer s.wg.Done()
-	group := make([]*writeReq, 0, s.opts.WriteGroupMax)
-	for {
-		first, ok := <-s.writeCh
-		if !ok {
-			return // closed
-		}
-		group = append(group[:0], first)
-
-		// drain any backlog without waiting
-	backlog:
-		for len(group) < s.opts.WriteGroupMax {
-			select {
-			case r, ok := <-s.writeCh:
-				if !ok {
-					s.commitGroup(group)
-					return
-				}
-				group = append(group, r)
-			default:
-				break backlog
-			}
-		}
-
-		if len(group) <= 1 {
-			// single write, no backlog — commit immediately
-			s.commitGroup(group)
-			continue
-		}
-
-		// backlog exists: wait up to WriteGroupInterval for more
-		timer := time.NewTimer(s.opts.WriteGroupInterval)
-	collect:
-		for len(group) < s.opts.WriteGroupMax {
-			select {
-			case r, ok := <-s.writeCh:
-				if !ok {
-					timer.Stop()
-					s.commitGroup(group)
-					return
-				}
-				group = append(group, r)
-			case <-timer.C:
-				break collect
-			}
-		}
-		timer.Stop()
-		s.commitGroup(group)
-	}
-}
-
-func (s *PebbleStore) commitGroup(group []*writeReq) {
-	t0 := time.Now()
-	defer func() {
-		s.groupSizeHist.recordGroupSz(int64(len(group)))
-		s.commitHist.record(time.Since(t0).Microseconds())
-	}()
-	batch := s.db.NewBatch()
-	defer batch.Close()
-
-	type pending struct {
-		req     *writeReq
-		deleted []nostr.Event // replace=true: versions actually deleted
-	}
-	pend := make([]pending, 0, len(group))
-	seenSave := make(map[nostr.ID]struct{}, len(group))
-	seenDel := make(map[nostr.ID]struct{}, len(group))
-	// In-group replace ledger: tracks the running newest event for each
-	// (pubkey,kind,dHash) tuple seen in this group, plus the events that
-	// were superseded and must be deleted at commit time. Without this,
-	// N concurrent same-key replaces coalesced into one group would all
-	// see an empty DB and all survive.
-	type replaceKey struct {
-		pk    nostr.PubKey
-		kind  uint32
-		dHash string // empty for replaceable; d-tag value for addressable
-	}
-	type replaceState struct {
-		newest   *nostr.Event   // running newest in DB+group
-		toDelete []*nostr.Event // events to delete at commit
-	}
-	replaces := make(map[replaceKey]*replaceState, 4)
-	mkReplaceKey := func(ev *nostr.Event) replaceKey {
-		k := replaceKey{pk: ev.PubKey, kind: uint32(ev.Kind)}
-		if ev.Kind.IsAddressable() {
-			k.dHash = ev.Tags.GetD()
-		}
-		return k
-	}
-
-	// Pre-pass: concurrent dedup check for plain saves. Pebble has no
-	// MultiGet, but db.Get is goroutine-safe and bloom-filtered, so a small
-	// worker pool beats serial lookups when the group is large. The map
-	// stores id -> exists; lookups that errored are simply absent from the
-	// map and the main loop falls through to the batch.Set path (Pebble
-	// will surface the error there if it persists).
-	const dedupWorkers = 8
-	saveDedup := make(map[nostr.ID]bool, len(group))
-	{
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		jobs := make(chan nostr.ID, len(group))
-		for w := 0; w < dedupWorkers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for jid := range jobs {
-					_, cl, err := s.db.Get(locatorKey(jid[:]))
-					if cl != nil {
-						cl.Close()
-					}
-					if err != nil && !errors.Is(err, pebble.ErrNotFound) {
-						continue
-					}
-					mu.Lock()
-					saveDedup[jid] = (err == nil)
-					mu.Unlock()
-				}
-			}()
-		}
-		for _, req := range group {
-			if !req.del && !req.replace {
-				jobs <- req.ev.ID
-			}
-		}
-		close(jobs)
-		wg.Wait()
-	}
-	// rollup counter deltas for this whole group, applied as one
-	// read-modify-write per counter key
-	counterDelta := make(map[string]int64, 8)
-	addDelta := func(key []byte, d int64) { counterDelta[string(key)] += d }
-	bump := func(ev *nostr.Event, d int64) {
-		day := dayOf(int64(ev.CreatedAt))
-		hour := hourOf(int64(ev.CreatedAt))
-		kind := uint32(ev.Kind)
-		addDelta(counterKey(kindDayCounterPrefix(kind), day), d)
-		addDelta(counterKey(dayCounterPrefix(), day), d)
-		addDelta(counterKey(kindHourCounterPrefix(kind), hour), d)
-		addDelta(counterKey(hourCounterPrefix(), hour), d)
-		addDelta(pkKindCounterKey(ev.PubKey[:], kind), d)
-	}
-
-	for _, req := range group {
-		id := req.ev.ID
-		lk := locatorKey(id[:])
-		ts := uint64(req.ev.CreatedAt)
-
-		if req.replace {
-			// Replace: the writer goroutine is the only decision point, so
-			// same-key replaces are strictly serialized FIFO. We maintain a
-			// per-group ledger so that replace #2 sees the (uncommitted)
-			// effect of replace #1 in the same group.
-			rkey := mkReplaceKey(req.ev)
-			st, ok := replaces[rkey]
-			if !ok {
-				// First replace for this key in the group: load DB state.
-				existing, newest, err := s.findReplaceVersions(req.ev)
-				if err != nil {
-					req.res <- writeRes{err: err}
-					continue
-				}
-				st = &replaceState{newest: newest}
-				for _, e := range existing {
-					st.toDelete = append(st.toDelete, e)
-				}
-				replaces[rkey] = st
-			}
-
-			// Decide: is req.ev strictly newer than the running newest?
-			if st.newest != nil && st.newest.CreatedAt >= req.ev.CreatedAt {
-				req.res <- writeRes{stored: false}
-				continue
-			}
-
-			// Accept: req.ev becomes the running newest. Whatever was the
-			// previous newest (DB-sourced or in-group) is now superseded by
-			// req.ev. Attribute ALL pending deletions to req.ev: from the
-			// caller's perspective, req.ev is the one that won and caused
-			// every prior version to be removed.
-			deleted := make([]nostr.Event, 0, len(st.toDelete)+1)
-			for _, old := range st.toDelete {
-				if old.ID == id {
-					continue
-				}
-				if _, dup := seenDel[old.ID]; !dup {
-					seenDel[old.ID] = struct{}{}
-					deleted = append(deleted, *old)
-				}
-			}
-			if st.newest != nil && st.newest.ID != id {
-				if _, dup := seenDel[st.newest.ID]; !dup {
-					seenDel[st.newest.ID] = struct{}{}
-					deleted = append(deleted, *st.newest)
-				}
-			}
-			// Reset ledger: the running newest is now req.ev; nothing else
-			// pending deletion for this key yet.
-			st.newest = req.ev
-			st.toDelete = st.toDelete[:0]
-
-			// Dedup: same id saved twice in one group is a no-op.
-			if _, dup := seenSave[id]; dup {
-				s.stats.dup.Add(1)
-				req.res <- writeRes{stored: false}
-				continue
-			}
-			seenSave[id] = struct{}{}
-
-			// Id-exists-in-DB check is unnecessary: even if the id is in DB,
-			// we just re-Set (Pebble dedups by key; value is the same encTS).
-			// Saves one point lookup per replace.
-			if err := batch.Set(lk, encTS(ts), nil); err != nil {
-				req.res <- writeRes{err: err}
-				continue
-			}
-			if err := batch.Set(bodyKey(ts, id[:]), req.raw, nil); err != nil {
-				req.res <- writeRes{err: err}
-				continue
-			}
-			for _, k := range indexKeysFor(req.ev, s.indexedTag) {
-				_ = batch.Set(k, nil, nil)
-			}
-			if req.bloom != nil {
-				_ = batch.Set(bloomKey(ts, id[:]), req.bloom, nil)
-			}
-			addHLLMerges(batch, req.ev)
-			bump(req.ev, 1)
-			// Apply deletions for the versions we just superseded. We delete
-			// their locator, body, and index keys, and decrement counters.
-			for i := range deleted {
-				old := &deleted[i]
-				oldLk := locatorKey(old.ID[:])
-				oldTs := uint64(old.CreatedAt)
-				_ = batch.Delete(oldLk, nil)
-				_ = batch.Delete(bodyKey(oldTs, old.ID[:]), nil)
-				_ = batch.Delete(bloomKey(oldTs, old.ID[:]), nil)
-				for _, k := range indexKeysFor(old, s.indexedTag) {
-					_ = batch.Delete(k, nil)
-				}
-				bump(old, -1)
-			}
-			pend = append(pend, pending{req: req, deleted: deleted})
-			continue
-		}
-
-		if !req.del {
-			if _, dup := seenSave[id]; dup {
-				s.stats.dup.Add(1)
-				req.res <- writeRes{stored: false}
-				continue
-			}
-			seenSave[id] = struct{}{}
-
-			// Dedup against DB: the pre-pass already did this concurrently.
-			if exists, ok := saveDedup[id]; ok && exists {
-				s.stats.dup.Add(1)
-				req.res <- writeRes{stored: false}
-				continue
-			}
-
-			if err := batch.Set(lk, encTS(ts), nil); err != nil {
-				req.res <- writeRes{err: err}
-				continue
-			}
-			if err := batch.Set(bodyKey(ts, id[:]), req.raw, nil); err != nil {
-				req.res <- writeRes{err: err}
-				continue
-			}
-			for _, k := range indexKeysFor(req.ev, s.indexedTag) {
-				_ = batch.Set(k, nil, nil)
-			}
-			if req.bloom != nil {
-				_ = batch.Set(bloomKey(ts, id[:]), req.bloom, nil)
-			}
-			addHLLMerges(batch, req.ev)
-			bump(req.ev, 1)
-			pend = append(pend, pending{req: req})
-		} else {
-			// delete: skip if already deleted (in this group or before)
-			if _, dup := seenDel[id]; dup {
-				req.res <- writeRes{stored: false}
-				continue
-			}
-			seenDel[id] = struct{}{}
-			_, cl, err := s.db.Get(lk)
-			if errors.Is(err, pebble.ErrNotFound) {
-				req.res <- writeRes{stored: false}
-				continue
-			}
-			if err != nil {
-				cl.Close()
-				req.res <- writeRes{err: err}
-				continue
-			}
-			cl.Close()
-
-			_ = batch.Delete(lk, nil)
-			_ = batch.Delete(bodyKey(ts, id[:]), nil)
-			_ = batch.Delete(bloomKey(ts, id[:]), nil)
-			for _, k := range indexKeysFor(req.ev, s.indexedTag) {
-				_ = batch.Delete(k, nil)
-			}
-			bump(req.ev, -1)
-			pend = append(pend, pending{req: req})
-		}
-	}
-
-	// apply rollup counter deltas as pebble.Merge operands: the DB-owned
-	// Merger sums them with any prior value at read/compaction time, so we
-	// skip the per-key read-modify-write entirely.
-	for ckey, delta := range counterDelta {
-		if delta == 0 {
-			continue
-		}
-		if err := batch.Merge([]byte(ckey), enc64(delta), nil); err != nil {
-			for _, p := range pend {
-				p.req.res <- writeRes{err: err}
-			}
-			return
-		}
-	}
-
-	var syncOpt *pebble.WriteOptions
-	if s.opts.WALSync {
-		syncOpt = pebble.Sync
+// submit routes a mutation to the shard owning its read-modify-write domain
+// and waits for the committed result.
+func (s *PebbleStore) submit(req *writeReq) writeRes {
+	var sh *writeShard
+	if req.replace {
+		sh = s.shardForReplace(req.ev)
 	} else {
-		syncOpt = pebble.NoSync
+		sh = s.shardForID(req.ev.ID)
 	}
-	err := batch.Commit(syncOpt)
-	for _, p := range pend {
-		if err == nil {
-			if p.req.replace {
-				s.stats.stored.Add(1)
-				s.stats.deleted.Add(int64(len(p.deleted)))
-			} else if p.req.del {
-				s.stats.deleted.Add(1)
-			} else {
-				s.stats.stored.Add(1)
-			}
-		}
-		p.req.res <- writeRes{stored: err == nil, deleted: p.deleted, err: err}
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	if s.closed.Load() {
+		return writeRes{err: ErrClosed}
 	}
+	select {
+	case sh.ch <- req:
+	default:
+		// backpressure: block instead of dropping
+		sh.ch <- req
+	}
+	return <-req.res
 }
 
 // readCounter returns the current value of a rollup counter (0 if absent).
@@ -842,25 +745,12 @@ func (s *PebbleStore) DeleteEvent(ctx context.Context, id nostr.ID) error {
 
 // delete is the delete pipeline entry.
 func (s *PebbleStore) delete(id nostr.ID) (deleted bool, err error) {
-	if s.closed.Load() {
-		return false, ErrClosed
-	}
 	ev, err := s.getEvent(id)
 	if err != nil || ev == nil {
 		return false, err
 	}
 	req := &writeReq{ev: ev, del: true, res: make(chan writeRes, 1)}
-	s.sendMu.RLock()
-	defer s.sendMu.RUnlock()
-	if s.closed.Load() {
-		return false, ErrClosed
-	}
-	select {
-	case s.writeCh <- req:
-	default:
-		s.writeCh <- req
-	}
-	r := <-req.res
+	r := s.submit(req)
 	return r.stored, r.err
 }
 
@@ -899,11 +789,9 @@ func (s *PebbleStore) ReplaceEvent(ctx context.Context, ev nostr.Event) ([]nostr
 }
 
 // replace routes the whole replace operation through the write pipeline so
-// the writer goroutine is the only decision point.
+// the shard owning this (pubkey,kind,dHash) domain is the only decision
+// point.
 func (s *PebbleStore) replace(ev *nostr.Event) ([]nostr.Event, error) {
-	if s.closed.Load() {
-		return nil, ErrClosed
-	}
 	if ev.CreatedAt < 0 {
 		return nil, ErrInvalidTimestamp
 	}
@@ -912,17 +800,7 @@ func (s *PebbleStore) replace(ev *nostr.Event) ([]nostr.Event, error) {
 		return nil, err
 	}
 	req := &writeReq{ev: ev, raw: bin, bloom: contentBloom(ev.Content), replace: true, res: make(chan writeRes, 1)}
-	s.sendMu.RLock()
-	defer s.sendMu.RUnlock()
-	if s.closed.Load() {
-		return nil, ErrClosed
-	}
-	select {
-	case s.writeCh <- req:
-	default:
-		s.writeCh <- req
-	}
-	r := <-req.res
+	r := s.submit(req)
 	return r.deleted, r.err
 }
 

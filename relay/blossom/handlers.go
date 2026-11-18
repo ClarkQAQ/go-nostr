@@ -43,6 +43,27 @@ func (bs *BlossomServer) checkAuth(w http.ResponseWriter, r *http.Request, actio
 	return auth, true
 }
 
+// hasServerTag reports whether the authorization event is scoped to this server.
+// BUD-11 defines the tag value as a bare domain name, but full URLs are accepted
+// too because clients in the wild send both.
+func hasServerTag(tags nostr.Tags, r *http.Request) bool {
+	u := nostr.HTTPHostURL(r, nostr.DefaultIPChecker)
+	host := strings.ToLower(u.Host)
+	address := strings.ToLower(u.String())
+
+	for _, tag := range tags {
+		if len(tag) < 2 || tag[0] != "server" {
+			continue
+		}
+
+		if value := strings.ToLower(strings.TrimSuffix(tag[1], "/")); value == host || value == address {
+			return true
+		}
+	}
+
+	return false
+}
+
 // handleUploadCheck verifies if an upload would be accepted without receiving the body.
 func (bs *BlossomServer) handleUploadCheck(w http.ResponseWriter, r *http.Request) {
 	auth, ok := bs.checkAuth(w, r, "upload")
@@ -269,8 +290,7 @@ func (bs BlossomServer) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if auth.Tags.FindWithValue("x", hash) == nil &&
-			auth.Tags.FindWithValue("server", nostr.HTTPHostURL(r, nostr.DefaultIPChecker).String()) == nil {
+		if auth.Tags.FindWithValue("x", hash) == nil && !hasServerTag(auth.Tags, r) {
 			blossomError(w, "invalid \"Authorization\" event \"x\" or \"server\" tag", http.StatusForbidden)
 			return
 		}
@@ -407,17 +427,9 @@ func (bs BlossomServer) handleList(w http.ResponseWriter, r *http.Request) {
 
 // handleDelete deletes a blob.
 func (bs BlossomServer) handleDelete(w http.ResponseWriter, r *http.Request) {
-	auth, e := readAuthorization(r)
-	if e != nil {
-		blossomError(w, "invalid \"Authorization\": "+e.Error(), http.StatusBadRequest)
+	auth, ok := bs.checkAuth(w, r, "delete")
+	if !ok {
 		return
-	}
-
-	if auth != nil {
-		if auth.Tags.FindWithValue("t", "delete") == nil {
-			blossomError(w, "invalid \"Authorization\" event \"t\" tag", http.StatusForbidden)
-			return
-		}
 	}
 
 	hash, mimeType, ok := parseHashPath(r.URL.Path)
@@ -426,8 +438,7 @@ func (bs BlossomServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if auth.Tags.FindWithValue("x", hash) == nil &&
-		auth.Tags.FindWithValue("server", nostr.HTTPHostURL(r, nostr.DefaultIPChecker).String()) == nil {
+	if auth.Tags.FindWithValue("x", hash) == nil && !hasServerTag(auth.Tags, r) {
 		blossomError(w, "invalid \"Authorization\" event \"x\" or \"server\" tag", http.StatusForbidden)
 		return
 	}

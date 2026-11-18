@@ -17,9 +17,9 @@ func readAuthorization(r *http.Request) (*nostr.Event, error) {
 		return nil, nil
 	}
 
-	eventj, err := base64.StdEncoding.DecodeString(token[6:])
+	eventj, err := decodeAuthorizationToken(token[6:])
 	if err != nil {
-		return nil, fmt.Errorf("invalid base64 token")
+		return nil, err
 	}
 	var evt nostr.Event
 	if err := easyjson.Unmarshal(eventj, &evt); err != nil {
@@ -36,10 +36,26 @@ func readAuthorization(r *http.Request) (*nostr.Event, error) {
 	if expirationTag == nil {
 		return nil, fmt.Errorf("missing \"expiration\" tag")
 	}
-	expiration, _ := strconv.ParseInt(expirationTag[1], 10, 64)
+	expiration, err := strconv.ParseInt(expirationTag[1], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid \"expiration\" tag")
+	}
 	if nostr.Timestamp(expiration) < nostr.Now() {
 		return nil, fmt.Errorf("event expired")
 	}
 
 	return &evt, nil
+}
+
+// decodeAuthorizationToken decodes the base64 payload of an authorization header.
+// BUD-11 mandates base64url without padding, but the padded variants are accepted
+// as well so tokens produced by older clients keep working.
+func decodeAuthorizationToken(token string) ([]byte, error) {
+	for _, encoding := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.StdEncoding} {
+		if eventj, err := encoding.DecodeString(token); err == nil {
+			return eventj, nil
+		}
+	}
+
+	return nil, fmt.Errorf("invalid base64 token")
 }

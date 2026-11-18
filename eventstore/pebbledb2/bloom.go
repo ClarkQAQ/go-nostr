@@ -65,17 +65,9 @@ func contentBloom(content string) []byte {
 		return nil
 	}
 	bloom := make([]byte, bloomBytes)
-	lower := make([]byte, len(content))
-	for i := 0; i < len(content); i++ {
-		c := content[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 32
-		}
-		lower[i] = c
-	}
 	setBits := 0
-	for i := 0; i+3 <= len(lower); i++ {
-		g := [3]byte{lower[i], lower[i+1], lower[i+2]}
+	for i := 0; i+3 <= len(content); i++ {
+		g := [3]byte{lowerASCII(content[i]), lowerASCII(content[i+1]), lowerASCII(content[i+2])}
 		if bloomSetCount(bloom, g) {
 			setBits++
 			if setBits >= bloomBits {
@@ -84,6 +76,14 @@ func contentBloom(content string) []byte {
 		}
 	}
 	return bloom
+}
+
+// lowerASCII lowercases an ASCII byte.
+func lowerASCII(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + 32
+	}
+	return c
 }
 
 // buildSearchGrams extracts the deduplicated byte trigrams of the lowercased
@@ -96,16 +96,7 @@ func buildSearchGrams(pattern string) [][3]byte {
 	out := make([][3]byte, 0, min(maxSearchGrams, len(pattern)-2))
 	seen := make(map[[3]byte]struct{}, min(maxSearchGrams, len(pattern)-2))
 	for i := 0; i+3 <= len(pattern) && len(out) < maxSearchGrams; i++ {
-		b0, b1, b2 := pattern[i], pattern[i+1], pattern[i+2]
-		if b0 >= 'A' && b0 <= 'Z' {
-			b0 += 32
-		}
-		if b1 >= 'A' && b1 <= 'Z' {
-			b1 += 32
-		}
-		if b2 >= 'A' && b2 <= 'Z' {
-			b2 += 32
-		}
+		b0, b1, b2 := lowerASCII(pattern[i]), lowerASCII(pattern[i+1]), lowerASCII(pattern[i+2])
 		g := [3]byte{b0, b1, b2}
 		if _, dup := seen[g]; dup {
 			continue

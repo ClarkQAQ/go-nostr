@@ -5,3 +5,4 @@ eventstore/pebbledb2/db/
 .claude/
 .omc/
 .agents/
+.DS_Store

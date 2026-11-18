@@ -34,6 +34,7 @@ import (
 
 var (
 	dir         = flag.String("dir", "/tmp/nosbench-db", "data directory")
+	profile     = flag.String("profile", "default", "options profile: default or highperf")
 	seed        = flag.Int("seed", 1_000_000, "events to seed (0 = skip seeding)")
 	writers     = flag.Int("writers", 64, "concurrent seeding writers")
 	qworkers    = flag.Int("qworkers", 8, "concurrent query workers")
@@ -42,8 +43,12 @@ var (
 	nauthors    = flag.Int("authors", 100_000, "author pool size")
 	nhashtags   = flag.Int("hashtags", 500, "hashtag pool size")
 	walsync     = flag.Bool("walsync", false, "fsync every write group")
+	shards      = flag.Int("shards", 0, "write shards (0 = auto)")
+	syncmode    = flag.String("syncmode", "", "durability: \"\" (derive from -walsync), commit, interval, none")
+	syncint     = flag.Duration("syncinterval", 20*time.Millisecond, "WAL fsync interval for -syncmode=interval")
 	cacheMB     = flag.Int("cache", 128, "block cache MiB")
 	compactions = flag.Int("compactions", 1, "max concurrent compactions")
+	groupmax    = flag.Int("groupmax", 0, "write group max (0 = profile value)")
 	settle      = flag.Int("settle", 0, "seconds to let compactions drain before querying")
 	fullcompact = flag.Bool("fullcompact", false, "force a full LSM compaction before querying")
 )
@@ -310,15 +315,49 @@ func main() {
 	now := time.Now().Unix()
 	ctx := context.Background()
 
-	opts := relaystore.DefaultOptions(*dir)
-	opts.WALSync = *walsync
-	opts.CacheSize = int64(*cacheMB) << 20
-	opts.MaxConcurrentCompactions = *compactions
+	var opts relaystore.Options
+	switch *profile {
+	case "default":
+		opts = relaystore.DefaultOptions(*dir)
+	case "highperf":
+		opts = relaystore.HighPerfOptions(*dir)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown -profile %q (want default or highperf)\n", *profile)
+		os.Exit(2)
+	}
+	// flags override the profile, but only when passed explicitly
+	passed := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { passed[f.Name] = true })
+	if passed["walsync"] {
+		opts.WALSync = *walsync
+		opts.SyncMode = relaystore.SyncModeAuto
+	}
+	if passed["shards"] {
+		opts.WriterShards = *shards
+	}
+	if passed["syncmode"] {
+		opts.SyncMode = *syncmode
+	}
+	if passed["syncinterval"] {
+		opts.SyncInterval = *syncint
+	}
+	if passed["cache"] {
+		opts.CacheSize = int64(*cacheMB) << 20
+	}
+	if passed["compactions"] {
+		opts.MaxConcurrentCompactions = *compactions
+	}
+	if *groupmax > 0 {
+		opts.WriteGroupMax = *groupmax
+	}
 	store, err := relaystore.Open(opts)
 	if err != nil {
 		panic(err)
 	}
 	defer store.Close()
+	eff := store.Options()
+	fmt.Printf("write pipeline: %d shard(s), sync=%s, groupmax=%d\n",
+		eff.WriterShards, eff.SyncMode, eff.WriteGroupMax)
 
 	d := newDataset(*nauthors, *nhashtags)
 
@@ -400,6 +439,7 @@ func main() {
 	fmt.Printf("warming up for %ds (%d workers)...\n", *warmup, *qworkers)
 	time.Sleep(time.Duration(*warmup) * time.Second)
 
+	statsBefore := store.Stats()
 	lat.reset()
 	qcount.Store(0)
 	t0 := time.Now()
@@ -408,9 +448,14 @@ func main() {
 	stop.Store(true)
 	wg.Wait()
 	elapsed := time.Since(t0)
+	statsAfter := store.Stats()
+	loaded := statsAfter.EventsLoaded - statsBefore.EventsLoaded
+	scanned := statsAfter.KeysScanned - statsBefore.KeysScanned
 
 	fmt.Printf("\ntotal queries: %d  (%.0f qps, %d workers)\n",
 		qcount.Load(), float64(qcount.Load())/elapsed.Seconds(), *qworkers)
+	fmt.Printf("scan throughput: %.0f events/s loaded, %.0f keys/s scanned\n",
+		float64(loaded)/elapsed.Seconds(), float64(scanned)/elapsed.Seconds())
 	lat.report()
 	fmt.Printf("\nheap=%dMiB  goroutines=%d\n", heapMiB(), runtime.NumGoroutine())
 	m = store.Metrics()

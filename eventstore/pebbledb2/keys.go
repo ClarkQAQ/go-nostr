@@ -1,6 +1,7 @@
 package pebbledb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"math"
@@ -383,7 +384,15 @@ func indexKeysFor(ev *nostr.Event, indexedTag func(name string) bool) [][]byte {
 	keys = append(keys, appendTail(pubkeyKindPrefix(pkBin, kind), ts, idBin))
 	keys = append(keys, appendTail(kindPrefix(kind), ts, idBin))
 	keys = append(keys, appendTail(timePrefix(), ts, idBin))
-	seen := make(map[string]struct{}, len(ev.Tags))
+	// Tag dedup: events carry a handful of indexed tags at most, so scanning
+	// the tag keys already built beats allocating a per-event map plus a
+	// string per tag prefix. Only tag-heavy events (contact lists) keep the
+	// map path, where the linear scan would turn quadratic.
+	base := len(keys)
+	var seen map[string]struct{}
+	if len(ev.Tags) > 8 {
+		seen = make(map[string]struct{}, len(ev.Tags))
+	}
 	for _, t := range ev.Tags {
 		if len(t) < 2 || !indexedTag(t[0]) {
 			continue
@@ -392,11 +401,24 @@ func indexKeysFor(ev *nostr.Event, indexedTag func(name string) bool) [][]byte {
 			continue
 		}
 		prefix := tagPrefix(t[0], t[1])
-		sp := string(prefix)
-		if _, dup := seen[sp]; dup {
-			continue
+		if seen != nil {
+			sp := string(prefix)
+			if _, dup := seen[sp]; dup {
+				continue
+			}
+			seen[sp] = struct{}{}
+		} else {
+			var dup bool
+			for _, k := range keys[base:] {
+				if bytes.Equal(k[:len(k)-tailLen], prefix) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
 		}
-		seen[sp] = struct{}{}
 		keys = append(keys, appendTail(prefix, ts, idBin))
 	}
 	return keys

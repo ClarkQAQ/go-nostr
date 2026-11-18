@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -89,13 +90,19 @@ func (q *filterRun) searchTasks() []searchTask {
 	if lo > hi {
 		return nil
 	}
-	segs := splitRange(lo, hi, 8)
+	segs := splitRange(lo, hi, searchParallelism())
 	tasks := make([]searchTask, 0, len(segs))
 	for _, seg := range segs {
 		tasks = append(tasks, searchTask{seg[0], seg[1]})
 	}
 	return tasks
 }
+
+// searchParallelism is how many time-range shards a content search is split
+// into. It scales with the machine so a search uses the cores instead of a
+// fixed 8-way split, while staying bounded so concurrent queries do not
+// multiply into thousands of iterators.
+func searchParallelism() int { return min(32, runtime.GOMAXPROCS(0)) }
 
 // searchRun executes a Search filter over the time index using the content
 // signature index to skip body reads. Query mode returns the top-limit
@@ -118,7 +125,7 @@ func (q *filterRun) searchRun(ctx context.Context) ([]nostr.Event, int64, error)
 	resCh := make(chan taskRes, len(tasks))
 	taskCh := make(chan searchTask)
 	var wg sync.WaitGroup
-	workers := min(8, len(tasks))
+	workers := min(searchParallelism(), len(tasks))
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {

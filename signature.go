@@ -3,24 +3,27 @@
 package nostr
 
 import (
+	"sync"
+
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 // Verify checks if the event signature is valid for the given event.
 // It won't look at the ID field, instead it will recompute the id from the entire event body.
 // Returns true if the signature is valid, false otherwise.
 func (evt Event) VerifySignature() bool {
-	// read and check pubkey
-	var x, y secp256k1.FieldVal
-	if overflow := x.SetByteSlice(evt.PubKey[0:32]); overflow {
-		return false
+	pubkey, ok := pubkeyCache.get(evt.PubKey)
+	if !ok {
+		// Decompressing the author key costs ~6.7µs, roughly 8% of a
+		// verification, and relays see the same authors over and over.
+		var err error
+		pubkey, err = schnorr.ParsePubKey(evt.PubKey[:])
+		if err != nil {
+			return false
+		}
+		pubkeyCache.put(evt.PubKey, pubkey)
 	}
-	if !secp256k1.DecompressY(&x, false, &y) {
-		return false
-	}
-	pubkey := secp256k1.NewPublicKey(&x, &y)
 
 	// read signature
 	var r btcec.FieldVal
@@ -34,6 +37,61 @@ func (evt Event) VerifySignature() bool {
 	// check signature
 	evt.SetID()
 	return sig.Verify(evt.ID[:], pubkey)
+}
+
+// pubkeyCache memoizes decompressed public keys. Decompression is a pure
+// function of the x-only key, so a hit is always equivalent to reparsing.
+// The cache is sharded by the first key byte (already uniform for a curve
+// point) and evicts half a shard at a time, which needs no LRU bookkeeping
+// but still bounds memory.
+var pubkeyCache = newPubkeyMemo(64, 128)
+
+type pubkeyMemo struct {
+	shards []pubkeyCacheShard
+	limit  int
+}
+
+type pubkeyCacheShard struct {
+	mu sync.RWMutex
+	m  map[PubKey]*btcec.PublicKey
+}
+
+func newPubkeyMemo(numShards, perShard int) *pubkeyMemo {
+	c := &pubkeyMemo{
+		shards: make([]pubkeyCacheShard, numShards),
+		limit:  perShard,
+	}
+	for i := range c.shards {
+		c.shards[i].m = make(map[PubKey]*btcec.PublicKey, perShard)
+	}
+	return c
+}
+
+func (c *pubkeyMemo) shard(pk PubKey) *pubkeyCacheShard {
+	return &c.shards[int(pk[0])%len(c.shards)]
+}
+
+func (c *pubkeyMemo) get(pk PubKey) (*btcec.PublicKey, bool) {
+	sh := c.shard(pk)
+	sh.mu.RLock()
+	pubkey, ok := sh.m[pk]
+	sh.mu.RUnlock()
+	return pubkey, ok
+}
+
+func (c *pubkeyMemo) put(pk PubKey, pubkey *btcec.PublicKey) {
+	sh := c.shard(pk)
+	sh.mu.Lock()
+	if len(sh.m) >= c.limit {
+		for k := range sh.m {
+			delete(sh.m, k)
+			if len(sh.m) <= c.limit/2 {
+				break
+			}
+		}
+	}
+	sh.m[pk] = pubkey
+	sh.mu.Unlock()
 }
 
 // Sign signs an event with a given privateKey.
