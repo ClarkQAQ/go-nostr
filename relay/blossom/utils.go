@@ -9,7 +9,8 @@ import (
 )
 
 func blossomError(w http.ResponseWriter, msg string, code int) {
-	w.Header().Add("X-Reason", msg)
+	w.Header().Set("X-Reason", msg)
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 }
 

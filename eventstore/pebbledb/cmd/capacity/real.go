@@ -20,6 +20,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/eventstore/pebbledb"
+	"fiatjaf.com/nostr/eventstore/pebbledb/internal/pebblelog"
 	"github.com/cockroachdb/pebble/v2"
 	"golang.org/x/sync/errgroup"
 )
@@ -252,7 +253,11 @@ func (c config) ingestReal(ref *realOracle) error {
 }
 
 func (c config) realPrefixSizes() error {
-	db, err := pebble.Open(c.dir, &pebble.Options{Merger: pebbledb.CounterMerger, ReadOnly: true})
+	db, err := pebble.Open(c.dir, &pebble.Options{
+		Logger:   pebblelog.Logger{},
+		Merger:   pebbledb.CounterMerger,
+		ReadOnly: true,
+	})
 	if err != nil {
 		return err
 	}

@@ -75,14 +75,13 @@ func (x MemoryBlobIndex) Delete(ctx context.Context, sha256 string, pubkey nostr
 					return oldValue, true
 				} else {
 					// remove this owner
-					oldValue.owners[idx] = oldValue.owners[len(oldValue.owners)-1]
-					oldValue.owners = oldValue.owners[0 : len(oldValue.owners)-1]
+					oldValue.owners = slices.Delete(slices.Clone(oldValue.owners), idx, idx+1)
 					return oldValue, false
 				}
 			}
 		}
 
-		return oldValue, true
+		return oldValue, !loaded
 	})
 
 	return nil

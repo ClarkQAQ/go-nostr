@@ -66,14 +66,16 @@ func TestMirrorDetectsAndServesBlobContentType(t *testing.T) {
 
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		response := serve(t, bs, method, "/"+hash+".tar.gz", "")
-		if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "application/x-compressed-tar" {
+		if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "image/png" {
 			t.Errorf("%s returned %d, Content-Type %q", method, response.Code, response.Header().Get("Content-Type"))
 		}
 	}
 	bs.RejectGet = func(_ context.Context, _ *nostr.Event, _, mimeType string) (bool, string, int) {
 		return mimeType == "text/html; charset=utf-8", "HTML is blocked", http.StatusForbidden
 	}
-	if response := serve(t, bs, http.MethodGet, "/"+hash+".html", ""); response.Code != http.StatusForbidden {
-		t.Errorf("GET with blocked MIME type returned %d", response.Code)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		if response := serve(t, bs, method, "/"+hash+".html", ""); response.Code != http.StatusForbidden {
+			t.Errorf("%s with blocked MIME type returned %d", method, response.Code)
+		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"fiatjaf.com/nostr/eventstore/pebbledb/internal/pebblelog"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/sstable"
@@ -207,6 +208,7 @@ func Open(o Options) (*PebbleStore, error) {
 	defer cache.Unref()
 	popts := &pebble.Options{
 		Cache: cache, Lock: lock, Comparer: pebble.DefaultComparer, Merger: CounterMerger,
+		Logger:                     pebblelog.Logger{},
 		MemTableSize:               o.MemTableSize,
 		MaxOpenFiles:               512,
 		WALBytesPerSync:            8 << 20,

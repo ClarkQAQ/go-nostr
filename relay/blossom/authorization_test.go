@@ -224,13 +224,13 @@ func TestHandleDelete(t *testing.T) {
 			status: http.StatusOK,
 		},
 		{
-			name:   "bare domain server tag",
+			name:   "bare domain server tag without hash",
 			tags:   nostr.Tags{{"t", "delete"}, expirationTag(60), {"server", "example.com"}},
-			status: http.StatusOK,
+			status: http.StatusForbidden,
 		},
 		{
-			name:   "full url server tag",
-			tags:   nostr.Tags{{"t", "delete"}, expirationTag(60), {"server", "http://example.com"}},
+			name:   "matching hash and full url server tag",
+			tags:   nostr.Tags{{"t", "delete"}, expirationTag(60), {"server", "http://example.com"}, {"x", validHashLower}},
 			status: http.StatusOK,
 		},
 		{

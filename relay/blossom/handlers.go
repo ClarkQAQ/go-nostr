@@ -1,150 +1,32 @@
 package blossom
 
 import (
-	"bytes"
-	"crypto/sha256"
+	"cmp"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nipb7/blossom"
-	"github.com/gabriel-vasile/mimetype"
 )
 
 type mirrorRequest struct {
 	URL string `json:"url"`
 }
 
-// helper to validate authorization header and action tag
-func (bs *BlossomServer) checkAuth(w http.ResponseWriter, r *http.Request, action string) (*nostr.Event, bool) {
-	auth, e := readAuthorization(r)
-	if e != nil {
-		blossomError(w, "invalid \"Authorization\": "+e.Error(), http.StatusBadRequest)
-		return nil, false
-	}
-
-	if auth == nil {
-		blossomError(w, "missing \"Authorization\" header", http.StatusUnauthorized)
-		return nil, false
-	}
-
-	if auth.Tags.FindWithValue("t", action) == nil {
-		blossomError(w, fmt.Sprintf("invalid \"Authorization\" event \"t\" tag for action %q", action), http.StatusForbidden)
-		return nil, false
-	}
-
-	return auth, true
-}
-
-// hasServerTag reports whether the authorization event is scoped to this server.
-// BUD-11 defines the tag value as a bare domain name, but full URLs are accepted
-// too because clients in the wild send both.
-func hasServerTag(tags nostr.Tags, r *http.Request) bool {
-	u := nostr.HTTPHostURL(r, nostr.DefaultIPChecker)
-	host := strings.ToLower(u.Host)
-	address := strings.ToLower(u.String())
-
-	for _, tag := range tags {
-		if len(tag) < 2 || tag[0] != "server" {
-			continue
-		}
-
-		if value := strings.ToLower(strings.TrimSuffix(tag[1], "/")); value == host || value == address {
-			return true
-		}
-	}
-
-	return false
-}
-
-// handleUploadCheck verifies if an upload would be accepted without receiving the body.
-func (bs *BlossomServer) handleUploadCheck(w http.ResponseWriter, r *http.Request) {
-	auth, ok := bs.checkAuth(w, r, "upload")
-	if !ok {
-		return
-	}
-
-	hash := r.Header.Get("X-SHA-256")
-	if len(hash) != 64 {
-		blossomError(w, "missing or invalid X-SHA-256 header", http.StatusBadRequest)
-		return
-	}
-
-	size, _ := strconv.ParseInt(r.Header.Get("X-Content-Length"), 10, 64)
-	if size < 1 {
-		blossomError(w, "missing or invalid X-Content-Length header", http.StatusBadRequest)
-		return
-	}
-
-	mimeType := r.Header.Get("X-Content-Type")
-	if mimeType == "" {
-		blossomError(w, "missing or invalid X-Content-Type header", http.StatusBadRequest)
-		return
-	}
-
-	if bs.RejectUpload != nil {
-		if reject, reason, code := bs.RejectUpload(r.Context(), auth, hash, size, mimeType); reject {
-			blossomError(w, reason, code)
-			return
-		}
-	}
-}
-
-func (bs BlossomServer) handleUpload(w http.ResponseWriter, r *http.Request) {
-	auth, ok := bs.checkAuth(w, r, "upload")
-	if !ok {
-		return
-	}
-
-	hash := r.Header.Get("X-SHA-256")
-	if hash == "" {
-		hash, _ = findTagValue(auth.Tags, "x")
-	}
-	if hash == "" {
-		blossomError(w, "auth no \"x\" tag found", http.StatusBadRequest)
-		return
-	}
-	if !isValid32ByteHex(hash) || auth.Tags.FindWithValue("x", hash) == nil {
-		blossomError(w, "invalid or unauthorized blob hash", http.StatusBadRequest)
-		return
-	}
-
-	size, _ := strconv.ParseInt(r.Header.Get("Content-Length"), 10, 64)
-	if size < 1 {
-		blossomError(w, "missing Content-Length header", http.StatusBadRequest)
-		return
-	}
-
-	mimeType := r.Header.Get("Content-Type")
-	if mimeType == "" {
-		blossomError(w, "missing or invalid Content-Type header", http.StatusBadRequest)
-		return
-	}
-
-	defer func() {
-		_, _ = io.CopyN(io.Discard, r.Body, size)
-		_ = r.Body.Close()
-	}()
-
-	bs.handleStoreBlob(w, r, auth, r.Body, hash, size, mimeType, false)
-}
-
-func (bs BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
-	auth, ok := bs.checkAuth(w, r, "upload")
+func (bs *BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
+	auth, ok := bs.authorize(w, r, "upload", true)
 	if !ok {
 		return
 	}
 
 	hash, ok := findTagValue(auth.Tags, "x")
-	if !ok {
+	if !ok || !isValid32ByteHex(hash) {
 		blossomError(w, "auth no \"x\" tag found", http.StatusBadRequest)
 		return
 	}
@@ -169,7 +51,12 @@ func (bs BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// download the blob
-	resp, e := mirrorHTTPClient.Get(u.String())
+	source, e := http.NewRequestWithContext(r.Context(), http.MethodGet, u.String(), nil)
+	if e != nil {
+		blossomError(w, "invalid source URL", http.StatusBadRequest)
+		return
+	}
+	resp, e := mirrorHTTPClient.Do(source)
 	if e != nil {
 		blossomError(w, "failed to download from url: "+e.Error(), http.StatusServiceUnavailable)
 		return
@@ -189,11 +76,6 @@ func (bs BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
 		size = parsedSize
 	}
 
-	if size < 1 {
-		blossomError(w, fmt.Sprintf("invalid \"Content-Length\": %d", size), http.StatusBadRequest)
-		return
-	}
-
 	mimeType := resp.Header.Get("Content-Type")
 	if mimeType == "" {
 		ext := path.Ext(u.Path)
@@ -202,228 +84,21 @@ func (bs BlossomServer) handleMirror(w http.ResponseWriter, r *http.Request) {
 		}
 		mimeType = mimeTypeByExtension(ext)
 	}
-	bs.handleStoreBlob(w, r, auth, resp.Body, hash, size, mimeType, true)
-}
-
-// handleStoreBlob checks the hash and saves the blob and its metadata.
-func (bs *BlossomServer) handleStoreBlob(w http.ResponseWriter, r *http.Request, auth *nostr.Event, reader io.Reader, hash string, size int64, mimeType string, sniff bool) {
-	if bd, e := bs.Store.Get(r.Context(), hash, nostr.HTTPHostURL(r, nostr.DefaultIPChecker)); e != nil {
-		blossomError(w, "failed to get metadata: "+e.Error(), http.StatusInternalServerError)
-		return
-	} else if bd != nil {
-		mimeType = bd.Type
-
-		if bs.RejectUpload != nil {
-			if reject, reason, code := bs.RejectUpload(r.Context(), auth, hash, size, mimeType); reject {
-				blossomError(w, reason, code)
-				return
-			}
-		}
-	} else {
-		if sniff || mimeType == "" {
-			peekBytes := make([]byte, min(size, 1024))
-			n, e := io.ReadFull(reader, peekBytes)
-			if e != nil && !errors.Is(e, io.EOF) && !errors.Is(e, io.ErrUnexpectedEOF) {
-				blossomError(w, "failed to read upstream body: "+e.Error(), http.StatusBadGateway)
-				return
-			}
-			peekBytes = peekBytes[:n]
-			reader = io.MultiReader(bytes.NewReader(peekBytes), reader)
-			if m := mimetype.Detect(peekBytes); mimeType == "" || !m.Is("application/octet-stream") {
-				mimeType = m.String()
-			}
-		}
-
-		if bs.RejectUpload != nil {
-			if reject, reason, code := bs.RejectUpload(r.Context(), auth, hash, size, mimeType); reject {
-				blossomError(w, reason, code)
-				return
-			}
-		}
-
-		hasher := sha256.New()
-
-		if bs.StoreBlob != nil {
-			if e := bs.StoreBlob(r.Context(), hash, mimeType, size,
-				io.TeeReader(io.LimitReader(reader, size), hasher)); e != nil {
-				blossomError(w, "failed to save blob: "+e.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-
-		if bodyHash := nostr.HexEncodeToString(hasher.Sum(nil)); hash != bodyHash {
-			if bs.DeleteBlob != nil {
-				if e := bs.DeleteBlob(r.Context(), hash, mimeType); e != nil {
-					blossomError(w, "failed to delete metadata: "+e.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
-
-			blossomError(w, fmt.Sprintf("blob hash does not match any \"x\" tag in authorization event: got %q, want %q",
-				hash, bodyHash), http.StatusBadRequest)
-			return
-		}
-	}
-
-	bd := blossom.BlobDescriptor{
-		URL:      nostr.HTTPHostURL(r, nostr.DefaultIPChecker, hash+blossom.ExtensionByMimeType(mimeType)).String(),
-		SHA256:   hash,
-		Size:     size,
-		Type:     mimeType,
-		Uploaded: nostr.Now(),
-	}
-
-	if e := bs.Store.Keep(r.Context(), bd, auth.PubKey); e != nil {
-		blossomError(w, "failed to save metadata: "+e.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if e := json.NewEncoder(w).Encode(bd); e != nil {
-		blossomError(w, "failed to write response: "+e.Error(), http.StatusInternalServerError)
-		return
+	if bs.admitUpload(w, r, auth, hash, size, mimeType, false) {
+		bs.storeUpload(w, r, auth, resp.Body, hash, size, mimeType, true)
 	}
 }
 
-// handleGetBlob retrieves a blob.
-func (bs BlossomServer) handleGetBlob(w http.ResponseWriter, r *http.Request) {
-	hash, requestedType, ok := parseHashPath(r.URL.Path)
+func (bs *BlossomServer) handleList(w http.ResponseWriter, r *http.Request) {
+	auth, ok := bs.authorize(w, r, "list", false)
 	if !ok {
-		blossomError(w, "invalid /<sha256>[.ext] path", http.StatusBadRequest)
 		return
 	}
-
-	auth, e := readAuthorization(r)
-	if e != nil {
-		blossomError(w, "invalid \"Authorization\": "+e.Error(), http.StatusBadRequest)
+	pubkey, err := nostr.PubKeyFromHex(r.URL.Path[6:])
+	if err != nil {
+		blossomError(w, "invalid public key", http.StatusBadRequest)
 		return
 	}
-
-	if auth != nil {
-		if auth.Tags.FindWithValue("t", "get") == nil {
-			blossomError(w, "invalid \"Authorization\" event \"t\" tag", http.StatusForbidden)
-			return
-		}
-
-		if auth.Tags.FindWithValue("x", hash) == nil && !hasServerTag(auth.Tags, r) {
-			blossomError(w, "invalid \"Authorization\" event \"x\" or \"server\" tag", http.StatusForbidden)
-			return
-		}
-	}
-
-	mimeType := requestedType
-	var modtime time.Time
-	if bd, _ := bs.Store.Get(r.Context(), hash, nostr.HTTPHostURL(r, nostr.DefaultIPChecker)); bd != nil {
-		if bd.Type != "" {
-			mimeType = bd.Type
-		}
-		modtime = bd.Uploaded.Time()
-	}
-
-	if bs.RejectGet != nil {
-		if reject, reason, code := bs.RejectGet(r.Context(), auth, hash, mimeType); reject {
-			blossomError(w, reason, code)
-			return
-		}
-		if requestedType != "" && requestedType != mimeType {
-			if reject, reason, code := bs.RejectGet(r.Context(), auth, hash, requestedType); reject {
-				blossomError(w, reason, code)
-				return
-			}
-		}
-	}
-
-	if bs.LoadBlob != nil {
-		reader, redirectURL, e := bs.LoadBlob(r.Context(), hash, mimeType)
-		if e != nil {
-			blossomError(w, "load failed: "+e.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		if reader != nil {
-			defer func() {
-				_ = reader.Close()
-			}()
-			w.Header().Set("ETag", hash)
-			w.Header().Set("Cache-Control", "public, max-age=604800, must-revalidate")
-			if requestedType != "" {
-				w.Header().Set("Content-Type", requestedType)
-				w.Header().Set("X-Content-Type-Options", "nosniff")
-				w.Header().Add("Content-Security-Policy", "sandbox")
-			}
-			http.ServeContent(w, r, hash+blossom.ExtensionByMimeType(mimeType), modtime, reader)
-			return
-		}
-
-		if redirectURL != nil {
-			if !strings.Contains(redirectURL.Path, hash) {
-				blossomError(w, "redirect url doesn't contain the file hash", http.StatusInternalServerError)
-				return
-			}
-
-			w.Header().Set("Expires", "0")
-			w.Header().Set("Pragma", "no-cache")
-			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-
-			http.Redirect(w, r, redirectURL.String(), http.StatusTemporaryRedirect)
-			return
-		}
-	}
-
-	if bs.CustomBlobNotFound != nil {
-		bs.CustomBlobNotFound(w, r, hash, mimeType)
-		return
-	}
-
-	blossomError(w, "file not found", http.StatusNotFound)
-}
-
-// handleHasBlob checks if a blob exists (HEAD request).
-func (bs BlossomServer) handleHasBlob(w http.ResponseWriter, r *http.Request) {
-	hash, requestedType, ok := parseHashPath(r.URL.Path)
-	if !ok {
-		blossomError(w, "invalid /<sha256>[.ext] path", http.StatusBadRequest)
-		return
-	}
-
-	if bd, e := bs.Store.Get(r.Context(), hash, nostr.HTTPHostURL(r, nostr.DefaultIPChecker)); e != nil {
-		blossomError(w, "query failed: "+e.Error(), http.StatusInternalServerError)
-		return
-	} else if bd != nil {
-		contentType := bd.Type
-		if requestedType != "" {
-			contentType = requestedType
-		}
-		w.Header().Set("Content-Length", strconv.FormatInt(bd.Size, 10))
-		w.Header().Set("Accept-Ranges", "bytes")
-		w.Header().Set("Content-Type", contentType)
-		return
-	}
-
-	blossomError(w, "file not found", http.StatusNotFound)
-}
-
-// handleList lists blobs for a pubkey.
-func (bs BlossomServer) handleList(w http.ResponseWriter, r *http.Request) {
-	auth, e := readAuthorization(r)
-	if e != nil {
-		blossomError(w, "invalid \"Authorization\": "+e.Error(), http.StatusBadRequest)
-		return
-	}
-
-	if auth != nil {
-		if auth.Tags.FindWithValue("t", "list") == nil {
-			blossomError(w, "invalid \"Authorization\" event \"t\" tag", http.StatusForbidden)
-			return
-		}
-	}
-
-	pubkey, e := nostr.PubKeyFromHex(r.URL.Path[6:])
-	if e != nil {
-		blossomError(w, "invalid pubkey: "+e.Error(), http.StatusBadRequest)
-		return
-	}
-
 	if bs.RejectList != nil {
 		if reject, reason, code := bs.RejectList(r.Context(), auth, pubkey); reject {
 			blossomError(w, reason, code)
@@ -431,80 +106,136 @@ func (bs BlossomServer) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-
-	if _, e := w.Write([]byte{'['}); e != nil {
-		blossomError(w, e.Error(), http.StatusInternalServerError)
+	query := r.URL.Query()
+	cursor := query.Get("cursor")
+	if cursor != "" && !isValid32ByteHex(cursor) {
+		blossomError(w, "invalid cursor", http.StatusBadRequest)
 		return
 	}
-	enc := json.NewEncoder(w)
-	first := true
-	for bd := range bs.Store.List(r.Context(), pubkey, nostr.HTTPHostURL(r, nostr.DefaultIPChecker)) {
-		if !first {
-			if _, e := w.Write([]byte{','}); e != nil {
-				blossomError(w, e.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-		first = false
-		if e := enc.Encode(bd); e != nil {
-			blossomError(w, e.Error(), http.StatusInternalServerError)
+	limit := 100
+	if bs.Endpoints == nil && bs.ListPage == nil {
+		limit = 1000
+	}
+	if query.Has("limit") {
+		limit, err = strconv.Atoi(query.Get("limit"))
+		if err != nil || limit < 1 || limit > 1000 {
+			blossomError(w, "invalid list limit", http.StatusBadRequest)
 			return
 		}
 	}
-	if _, e := w.Write([]byte{']'}); e != nil {
-		blossomError(w, e.Error(), http.StatusInternalServerError)
+
+	blobs, err := bs.listPage(r, pubkey, cursor, limit)
+	if err != nil {
+		writeBackendError(w, err, "failed to list blobs")
 		return
 	}
+	if blobs == nil {
+		blobs = []blossom.BlobDescriptor{}
+	}
+	blobs = slices.Clone(blobs)
+	for index, desc := range blobs {
+		blobs[index] = bs.describe(r, desc)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(blobs)
 }
 
-// handleDelete deletes a blob.
-func (bs BlossomServer) handleDelete(w http.ResponseWriter, r *http.Request) {
-	auth, ok := bs.checkAuth(w, r, "delete")
+func (bs *BlossomServer) listPage(r *http.Request, pubkey nostr.PubKey, cursor string, limit int) ([]blossom.BlobDescriptor, error) {
+	if bs.ListPage != nil {
+		return bs.ListPage(r.Context(), pubkey, cursor, limit)
+	}
+	if bs.Store == nil {
+		return nil, &HTTPError{Status: http.StatusServiceUnavailable, Reason: "blob listing is unavailable"}
+	}
+	blobs := slices.Collect(bs.Store.List(r.Context(), pubkey, bs.origin(r)))
+	slices.SortFunc(blobs, func(a, b blossom.BlobDescriptor) int {
+		if a.Uploaded == b.Uploaded {
+			return strings.Compare(a.SHA256, b.SHA256)
+		}
+		return cmp.Compare(b.Uploaded, a.Uploaded)
+	})
+	if cursor != "" {
+		index := slices.IndexFunc(blobs, func(desc blossom.BlobDescriptor) bool { return desc.SHA256 == cursor })
+		if index == -1 {
+			return nil, &HTTPError{Status: http.StatusBadRequest, Reason: "unknown cursor"}
+		}
+		blobs = blobs[index+1:]
+	}
+	return blobs[:min(len(blobs), limit)], nil
+}
+
+func (bs *BlossomServer) handleDelete(w http.ResponseWriter, r *http.Request) {
+	auth, ok := bs.authorize(w, r, "delete", true)
 	if !ok {
 		return
 	}
-
-	hash, mimeType, ok := parseHashPath(r.URL.Path)
+	hash, _, ok := parseHashPath(r.URL.Path)
 	if !ok {
-		blossomError(w, "invalid /<sha256>[.ext] path", http.StatusBadRequest)
+		blossomError(w, "invalid blob path", http.StatusBadRequest)
 		return
 	}
-
-	if auth.Tags.FindWithValue("x", hash) == nil && !hasServerTag(auth.Tags, r) {
-		blossomError(w, "invalid \"Authorization\" event \"x\" or \"server\" tag", http.StatusForbidden)
+	if !allowsHash(auth.Tags, hash, true) {
+		blossomError(w, "authorization does not allow this blob", http.StatusForbidden)
 		return
 	}
-
-	if bd, _ := bs.Store.Get(r.Context(), hash, nostr.HTTPHostURL(r, nostr.DefaultIPChecker)); bd != nil {
-		mimeType = bd.Type
-	}
-
+	mimeType := binaryMediaType
 	if bs.RejectDelete != nil {
+		desc, err := bs.lookup(r, hash)
+		if desc != nil && desc.Type != "" {
+			mimeType = desc.Type
+		}
 		if reject, reason, code := bs.RejectDelete(r.Context(), auth, hash, mimeType); reject {
 			blossomError(w, reason, code)
 			return
 		}
-	}
-
-	if e := bs.Store.Delete(r.Context(), hash, auth.PubKey); e != nil {
-		blossomError(w, "delete of blob entry failed: "+e.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	// Check if any other user owns this blob before physical deletion
-	if bd, e := bs.Store.Get(r.Context(), hash, nostr.HTTPHostURL(r, nostr.DefaultIPChecker)); e == nil && bd == nil {
-		if bs.DeleteBlob != nil {
-			if e := bs.DeleteBlob(r.Context(), hash, mimeType); e != nil {
-				blossomError(w, "failed to delete blob: "+e.Error(), http.StatusInternalServerError)
-				return
-			}
+		if err != nil {
+			writeBackendError(w, err, "failed to look up blob")
+			return
 		}
 	}
+	if bs.Mutations != nil {
+		if err := bs.Mutations.DeleteOwned(r.Context(), auth.PubKey, hash); err != nil {
+			writeBackendError(w, err, "failed to delete blob")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err := bs.deleteLegacy(r, auth.PubKey, hash); err != nil {
+		writeBackendError(w, err, "failed to delete blob")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (bs *BlossomServer) deleteLegacy(r *http.Request, owner nostr.PubKey, hash string) error {
+	bs.legacyMutations.Lock()
+	defer bs.legacyMutations.Unlock()
+	if bs.Store == nil {
+		return &HTTPError{Status: http.StatusServiceUnavailable, Reason: "blob storage is unavailable"}
+	}
+	desc, err := bs.lookup(r, hash)
+	if err != nil || desc == nil {
+		return err
+	}
+	if err := bs.Store.Delete(r.Context(), hash, owner); err != nil {
+		return err
+	}
+	if bs.DeleteBlob != nil {
+		remaining, err := bs.lookup(r, hash)
+		if err != nil {
+			return err
+		}
+		if remaining == nil {
+			return bs.DeleteBlob(r.Context(), hash, desc.Type)
+		}
+	}
+	return nil
 }
 
 // handleReport handles reporting of objectionable content.
-func (bs BlossomServer) handleReport(w http.ResponseWriter, r *http.Request) {
+func (bs *BlossomServer) handleReport(w http.ResponseWriter, r *http.Request) {
 	var evt nostr.Event
 	if e := json.NewDecoder(r.Body).Decode(&evt); e != nil {
 		blossomError(w, "can't parse event", http.StatusBadRequest)
@@ -525,6 +256,6 @@ func (bs BlossomServer) handleReport(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleMedia redirects legacy media paths to upload.
-func (bs BlossomServer) handleMedia(w http.ResponseWriter, r *http.Request) {
+func (bs *BlossomServer) handleMedia(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/upload", http.StatusTemporaryRedirect)
 }
